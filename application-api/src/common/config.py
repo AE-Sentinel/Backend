@@ -49,6 +49,7 @@ LINES_TABLE = _get("LINES_TABLE")
 EVENTS_TABLE = _get("EVENTS_TABLE")
 ALERTS_TABLE = _get("ALERTS_TABLE")
 CONNECTIONS_TABLE = _get("CONNECTIONS_TABLE")
+VESSELS_TABLE = _get("VESSELS_TABLE")
 
 # --- ML inference (same team account; AssumeRole only if endpoint is elsewhere)
 SAGEMAKER_ENDPOINT = _get("SAGEMAKER_ENDPOINT")

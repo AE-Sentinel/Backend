@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Optional
 
 from clients import sns_client
-from common.errors import AppError, LINE_NOT_FOUND
+from common.errors import AppError, ALERT_NOT_FOUND, LINE_NOT_FOUND, VESSEL_NOT_FOUND
 from common.ids import new_alert_id, utcnow_iso
 from models import contracts, records
 from models.records import AlertRecord
@@ -52,6 +52,28 @@ def dashboard_summary(repo) -> dict:
     summary = repo.summary()
     summary["recentEvents"] = [e.to_dict() for e in repo.list_events(limit=5)]
     return summary
+
+
+def list_alerts(repo, limit: int = 50) -> list[dict]:
+    return [a.to_dict() for a in repo.list_alerts(limit)]
+
+
+def get_alert(repo, alert_id: str) -> dict:
+    alert = repo.get_alert(alert_id)
+    if alert is None:
+        raise AppError(ALERT_NOT_FOUND, f"alertId {alert_id} was not found", 404)
+    return alert.to_dict()
+
+
+def list_vessels(repo) -> list[dict]:
+    return [v.to_dict() for v in repo.list_vessels()]
+
+
+def get_vessel(repo, vessel_id: str) -> dict:
+    vessel = repo.get_vessel(vessel_id)
+    if vessel is None:
+        raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
+    return vessel.to_dict()
 
 
 def send_test_alert(repo, line_id: Optional[str] = None) -> dict:

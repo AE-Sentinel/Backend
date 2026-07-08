@@ -63,6 +63,7 @@ class LineStatus:
     lastEventId: Optional[str] = None
     snapbackZone: Optional[SnapbackZone] = None
     deviceOnline: bool = True
+    vesselId: Optional[str] = None  # ship whose bollard carries this line's sensor
 
     def to_dict(self) -> dict:
         return _clean(
@@ -77,6 +78,7 @@ class LineStatus:
                 "lastEventId": self.lastEventId,
                 "snapbackZone": self.snapbackZone.to_dict() if self.snapbackZone else None,
                 "deviceOnline": self.deviceOnline,
+                "vesselId": self.vesselId,
             }
         )
 
@@ -136,6 +138,34 @@ class AlertRecord:
     sentAt: str
     traceId: str
     messageId: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return _clean(asdict(self))
+
+
+VESSEL_STATUSES = ("BERTHED", "APPROACHING", "DEPARTED")
+
+
+@dataclass
+class VesselRecord:
+    """A ship whose mooring bollards carry the AE sensors.
+
+    ``lat``/``lon`` place the vessel marker on the map. Mooring lines reference
+    a vessel via ``LineStatus.vesselId``.
+    """
+
+    vesselId: str
+    name: str
+    siteId: str
+    berthId: str
+    createdAt: str
+    updatedAt: str
+    imo: Optional[str] = None
+    vesselType: Optional[str] = None
+    lengthOverallM: Optional[float] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    status: str = "BERTHED"
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))

@@ -20,17 +20,33 @@ from common import config
 from common.errors import AppError, EVENT_NOT_FOUND
 from common.ids import utcnow_iso
 from models import records
-from models.records import AlertRecord, EventRecord, LineLayout, LineStatus
+from models.records import AlertRecord, EventRecord, LineLayout, LineStatus, VesselRecord
 
 
 # --- Demo seed data (in-memory backend only) ---------------------------------
+def _seed_vessels() -> List[VesselRecord]:
+    now = utcnow_iso()
+    return [
+        VesselRecord(
+            vesselId="vessel-01", name="HYUNDAI FORWARD", siteId="yard-a", berthId="berth-01",
+            createdAt=now, updatedAt=now, imo="9812345", vesselType="Container",
+            lengthOverallM=300.0, lat=34.7517, lon=126.3894, status="BERTHED",
+        ),
+        VesselRecord(
+            vesselId="vessel-02", name="SEA GUARDIAN", siteId="yard-a", berthId="berth-02",
+            createdAt=now, updatedAt=now, imo="9765432", vesselType="Bulk Carrier",
+            lengthOverallM=229.0, lat=34.7531, lon=126.3925, status="BERTHED",
+        ),
+    ]
+
+
 def _seed_lines() -> List[LineStatus]:
     now = utcnow_iso()
-    layouts = {
-        "mooring-01": LineLayout(anchorX=120.0, anchorY=80.0, headingDeg=200.0),
-        "mooring-02": LineLayout(anchorX=180.0, anchorY=90.0, headingDeg=160.0),
-        "mooring-03": LineLayout(anchorX=150.0, anchorY=110.0, headingDeg=130.0),
-    }
+    specs = [
+        ("mooring-01", "vessel-01", LineLayout(120.0, 80.0, 200.0)),
+        ("mooring-02", "vessel-01", LineLayout(180.0, 90.0, 160.0)),
+        ("mooring-03", "vessel-02", LineLayout(150.0, 110.0, 130.0)),
+    ]
     return [
         LineStatus(
             lineId=line_id,
@@ -40,8 +56,9 @@ def _seed_lines() -> List[LineStatus]:
             riskScore=0.0,
             updatedAt=now,
             layout=layout,
+            vesselId=vessel_id,
         )
-        for line_id, layout in layouts.items()
+        for line_id, vessel_id, layout in specs
     ]
 
 
@@ -54,7 +71,10 @@ class InMemoryAppRepository:
         self._alerts: dict[str, AlertRecord] = {}
         self._connections: set[str] = set()
         self._seen_events: set[str] = set()
+        self._vessels: dict[str, VesselRecord] = {}
         if seed:
+            for vessel in _seed_vessels():
+                self._vessels[vessel.vesselId] = vessel
             for line in _seed_lines():
                 self._lines[line.lineId] = line
 
@@ -97,6 +117,22 @@ class InMemoryAppRepository:
             self._lines[line_id] = line
         return line
 
+    def delete_line(self, line_id: str) -> bool:
+        return self._lines.pop(line_id, None) is not None
+
+    # --- vessels ---
+    def put_vessel(self, vessel: VesselRecord) -> None:
+        self._vessels[vessel.vesselId] = vessel
+
+    def get_vessel(self, vessel_id: str) -> Optional[VesselRecord]:
+        return self._vessels.get(vessel_id)
+
+    def list_vessels(self) -> List[VesselRecord]:
+        return sorted(self._vessels.values(), key=lambda v: v.vesselId)
+
+    def delete_vessel(self, vessel_id: str) -> bool:
+        return self._vessels.pop(vessel_id, None) is not None
+
     # --- events ---
     def put_event(self, event: EventRecord) -> None:
         self._events[event.eventId] = event
@@ -126,6 +162,9 @@ class InMemoryAppRepository:
         event.acknowledgedAt = utcnow_iso()
         return event
 
+    def delete_event(self, event_id: str) -> bool:
+        return self._events.pop(event_id, None) is not None
+
     # --- alerts ---
     def put_alert(self, alert: AlertRecord) -> None:
         self._alerts[alert.alertId] = alert
@@ -136,6 +175,12 @@ class InMemoryAppRepository:
     def list_alerts(self, limit: int = 50) -> List[AlertRecord]:
         items = sorted(self._alerts.values(), key=lambda a: a.sentAt, reverse=True)
         return items[:limit]
+
+    def get_alert(self, alert_id: str) -> Optional[AlertRecord]:
+        return self._alerts.get(alert_id)
+
+    def delete_alert(self, alert_id: str) -> bool:
+        return self._alerts.pop(alert_id, None) is not None
 
     # --- websocket connections ---
     def add_connection(self, connection_id: str) -> None:
@@ -163,6 +208,7 @@ class InMemoryAppRepository:
             "activeDangerEvents": len(unacked),
             "totalEvents": len(self._events),
             "totalAlerts": len(self._alerts),
+            "totalVessels": len(self._vessels),
             "generatedAt": utcnow_iso(),
         }
 
@@ -188,6 +234,7 @@ class DynamoAppRepository(InMemoryAppRepository):
         self._lines_tbl = ddb.Table(config.LINES_TABLE)
         self._events_tbl = ddb.Table(config.EVENTS_TABLE)
         self._alerts_tbl = ddb.Table(config.ALERTS_TABLE) if config.ALERTS_TABLE else None
+        self._vessels_tbl = ddb.Table(config.VESSELS_TABLE) if config.VESSELS_TABLE else None
         self._connections_tbl = (
             ddb.Table(config.CONNECTIONS_TABLE) if config.CONNECTIONS_TABLE else None
         )
@@ -236,6 +283,37 @@ class DynamoAppRepository(InMemoryAppRepository):
             self.upsert_line_status(line)
         return line
 
+    def delete_line(self, line_id: str) -> bool:
+        existed = self.get_line(line_id) is not None
+        self._lines_tbl.delete_item(Key={"lineId": line_id})
+        return existed
+
+    # --- vessels ---
+    def put_vessel(self, vessel: VesselRecord) -> None:
+        if self._vessels_tbl is not None:
+            self._vessels_tbl.put_item(Item=self._to_item(vessel.to_dict()))
+
+    def get_vessel(self, vessel_id: str) -> Optional[VesselRecord]:
+        if self._vessels_tbl is None:
+            return None
+        resp = self._vessels_tbl.get_item(Key={"vesselId": vessel_id})
+        item = resp.get("Item")
+        return _vessel_from_dict(self._from_item(item)) if item else None
+
+    def list_vessels(self) -> List[VesselRecord]:
+        if self._vessels_tbl is None:
+            return []
+        items = self._vessels_tbl.scan().get("Items", [])
+        vessels = [_vessel_from_dict(self._from_item(i)) for i in items]
+        return sorted(vessels, key=lambda v: v.vesselId)
+
+    def delete_vessel(self, vessel_id: str) -> bool:
+        if self._vessels_tbl is None:
+            return False
+        existed = self.get_vessel(vessel_id) is not None
+        self._vessels_tbl.delete_item(Key={"vesselId": vessel_id})
+        return existed
+
     def put_event(self, event: EventRecord) -> None:
         self._events_tbl.put_item(Item=self._to_item(event.to_dict()))
 
@@ -263,6 +341,11 @@ class DynamoAppRepository(InMemoryAppRepository):
         self.put_event(event)
         return event
 
+    def delete_event(self, event_id: str) -> bool:
+        existed = self.get_event(event_id) is not None
+        self._events_tbl.delete_item(Key={"eventId": event_id})
+        return existed
+
     def put_alert(self, alert: AlertRecord) -> None:
         if self._alerts_tbl is not None:
             self._alerts_tbl.put_item(Item=self._to_item(alert.to_dict()))
@@ -282,6 +365,20 @@ class DynamoAppRepository(InMemoryAppRepository):
         alerts = [_alert_from_dict(self._from_item(i)) for i in items]
         alerts.sort(key=lambda a: a.sentAt, reverse=True)
         return alerts[:limit]
+
+    def get_alert(self, alert_id: str) -> Optional[AlertRecord]:
+        if self._alerts_tbl is None:
+            return None
+        resp = self._alerts_tbl.get_item(Key={"alertId": alert_id})
+        item = resp.get("Item")
+        return _alert_from_dict(self._from_item(item)) if item else None
+
+    def delete_alert(self, alert_id: str) -> bool:
+        if self._alerts_tbl is None:
+            return False
+        existed = self.get_alert(alert_id) is not None
+        self._alerts_tbl.delete_item(Key={"alertId": alert_id})
+        return existed
 
     # --- websocket connections (persisted in DynamoDB) ---
     def add_connection(self, connection_id: str) -> None:
@@ -323,6 +420,7 @@ class DynamoAppRepository(InMemoryAppRepository):
             "activeDangerEvents": len(unacked),
             "totalEvents": len(events),
             "totalAlerts": len(self.list_alerts(limit=1000)),
+            "totalVessels": len(self.list_vessels()),
             "generatedAt": utcnow_iso(),
         }
 
@@ -354,6 +452,24 @@ def _line_from_dict(d: dict) -> LineStatus:
         lastEventId=d.get("lastEventId"),
         snapbackZone=_zone_from_dict(d.get("snapbackZone")),
         deviceOnline=d.get("deviceOnline", True),
+        vesselId=d.get("vesselId"),
+    )
+
+
+def _vessel_from_dict(d: dict) -> VesselRecord:
+    return VesselRecord(
+        vesselId=d["vesselId"],
+        name=d["name"],
+        siteId=d.get("siteId", ""),
+        berthId=d.get("berthId", ""),
+        createdAt=d.get("createdAt", ""),
+        updatedAt=d.get("updatedAt", ""),
+        imo=d.get("imo"),
+        vesselType=d.get("vesselType"),
+        lengthOverallM=d.get("lengthOverallM"),
+        lat=d.get("lat"),
+        lon=d.get("lon"),
+        status=d.get("status", "BERTHED"),
     )
 
 

@@ -1,0 +1,483 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AE-Sentinel Application backend (single team account). Provisions the
+  ingestion pipeline, REST API, WebSocket API, DynamoDB tables, SNS topic and
+  the IoT Rule that feeds the ingestion Lambda. All resources live in one team
+  account, so integrations use same-account IAM (no cross-account roles).
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  SageMakerEndpointName:
+    Type: String
+    Default: ""
+    Description: >
+      SageMaker real-time endpoint name for inference. Leave empty to use the
+      built-in deterministic mock classifier.
+  BedrockModelId:
+    Type: String
+    Default: ""
+    Description: >
+      Bedrock model id for alert-text generation. Leave empty to use the Korean
+      template sentence.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Optional email address to subscribe to the SNS alert topic. Leave empty
+      to skip (subscribe manually later).
+  IoTTopicFilter:
+    Type: String
+    Default: "aesentinel/+/features"
+    Description: MQTT topic filter the IoT Rule listens on for AE feature events.
+  WebSocketStageName:
+    Type: String
+    Default: "prod"
+    Description: Stage name for the WebSocket API.
+  CallbackUrls:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173/"
+    Description: Cognito OAuth callback URLs (frontend origins).
+  LogoutUrls:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173/"
+    Description: Cognito OAuth sign-out URLs.
+  GoogleClientId:
+    Type: String
+    Default: ""
+    Description: Google OAuth 2.0 client id (leave empty to disable Google sign-in).
+  GoogleClientSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Google OAuth 2.0 client secret (required only if GoogleClientId is set).
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasGoogle: !Not [!Equals [!Ref GoogleClientId, ""]]
+
+# ---------------------------------------------------------------------------
+# Globals (shared across all functions)
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 15
+    MemorySize: 256
+    Architectures: [arm64]
+    # NOTE: AWS_REGION is provided automatically by the Lambda runtime and must
+    # not be set here. config.py reads it from the runtime environment.
+    Environment:
+      Variables:
+        LINES_TABLE: !Ref LinesTable
+        EVENTS_TABLE: !Ref EventsTable
+        ALERTS_TABLE: !Ref AlertsTable
+        CONNECTIONS_TABLE: !Ref ConnectionsTable
+        VESSELS_TABLE: !Ref VesselsTable
+        SNS_TOPIC_ARN: !Ref AlertsTopic
+        SAGEMAKER_ENDPOINT: !Ref SageMakerEndpointName
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+Resources:
+  # -------------------------------------------------------------------------
+  # DynamoDB tables
+  # -------------------------------------------------------------------------
+  LinesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-lines"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: lineId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: lineId
+          KeyType: HASH
+
+  EventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-events"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: eventId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventId
+          KeyType: HASH
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-alerts"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alertId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alertId
+          KeyType: HASH
+
+  ConnectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-ws-connections"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: connectionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: connectionId
+          KeyType: HASH
+
+  VesselsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-vessels"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: vesselId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: vesselId
+          KeyType: HASH
+
+  # -------------------------------------------------------------------------
+  # SNS topic (worker evacuation alerts)
+  # -------------------------------------------------------------------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: AE-Sentinel Alerts
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # -------------------------------------------------------------------------
+  # Lambda: ingestion (IoT Rule -> validate -> inference -> snapback -> alert)
+  # -------------------------------------------------------------------------
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingest"
+      CodeUri: ../../application-api/src
+      Handler: handlers.ingest.handler
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - Statement:
+            - Sid: SnsPublish
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertsTopic
+            - Sid: SagemakerInvoke
+              Effect: Allow
+              Action: sagemaker:InvokeEndpoint
+              Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/*"
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*"
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+      Events:
+        IotFeature:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            Sql: !Sub "SELECT * FROM '${IoTTopicFilter}'"
+
+  # -------------------------------------------------------------------------
+  # Lambda: REST API router (all /v1 routes)
+  # -------------------------------------------------------------------------
+  RestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-rest"
+      CodeUri: ../../application-api/src
+      Handler: handlers.rest_api.handler
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - Statement:
+            - Sid: SnsPublish
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertsTopic
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+      # One event per method (NOT ANY) so OPTIONS is left to API Gateway's
+      # automatic CORS preflight handling (which bypasses the JWT authorizer).
+      Events:
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: "/{proxy+}"
+            Method: GET
+        Post:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: "/{proxy+}"
+            Method: POST
+        Put:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: "/{proxy+}"
+            Method: PUT
+        Delete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: "/{proxy+}"
+            Method: DELETE
+
+  # -------------------------------------------------------------------------
+  # Lambda: WebSocket connection manager ($connect / $disconnect)
+  # -------------------------------------------------------------------------
+  WebSocketFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ws"
+      CodeUri: ../../application-api/src
+      Handler: handlers.websocket.handler
+      Timeout: 10
+      MemorySize: 128
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+
+  # -------------------------------------------------------------------------
+  # HTTP API (REST /v1)  -- WARNING: no authorizer yet (see README/notes)
+  # -------------------------------------------------------------------------
+  RestApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # Default stage is "$default" -> invoke URL has no stage path segment.
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+      # Cognito JWT protects all routes by default. The docs routes below opt
+      # out (Authorizer: NONE) so the Swagger UI stays public.
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+        DefaultAuthorizer: CognitoJwt
+
+  # -------------------------------------------------------------------------
+  # WebSocket API ($connect / $disconnect -> WebSocketFunction)
+  # -------------------------------------------------------------------------
+  WebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-ws"
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+
+  WsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebSocketFunction.Arn}/invocations"
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "$connect"
+      Target: !Sub "integrations/${WsIntegration}"
+
+  WsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "$disconnect"
+      Target: !Sub "integrations/${WsIntegration}"
+
+  WsStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [WsConnectRoute, WsDisconnectRoute]
+    Properties:
+      ApiId: !Ref WebSocketApi
+      StageName: !Ref WebSocketStageName
+      AutoDeploy: true
+
+  WsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WebSocketFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+
+  # -------------------------------------------------------------------------
+  # Public API docs (Swagger UI + spec) - no authorizer
+  # -------------------------------------------------------------------------
+  DocsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-docs"
+      CodeUri: ../../application-api/src
+      Handler: handlers.docs.handler
+      MemorySize: 128
+      Events:
+        Docs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: /docs
+            Method: GET
+            Auth: { Authorizer: NONE }
+        Spec:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RestApi
+            Path: /openapi.yaml
+            Method: GET
+            Auth: { Authorizer: NONE }
+
+  # -------------------------------------------------------------------------
+  # Cognito (auth) - User Pool + SPA app client + Hosted UI domain (+Google)
+  # -------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+
+  GoogleIdP:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        name: name
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders: !If [HasGoogle, [COGNITO, !Ref GoogleIdP], [COGNITO]]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: !Ref CallbackUrls
+      LogoutURLs: !Ref LogoutUrls
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub "ae-sentinel-${AWS::AccountId}"
+      UserPoolId: !Ref UserPool
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  RestApiUrl:
+    Description: Base URL for the REST API (append /v1/...)
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com"
+  WebSocketConnectUrl:
+    Description: WebSocket connect URL (wss)
+    Value: !Sub "wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+  WebSocketCallbackUrl:
+    Description: WebSocket management/callback URL used by the backend for push
+    Value: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+  IngestFunctionName:
+    Value: !Ref IngestFunction
+  RestFunctionName:
+    Value: !Ref RestFunction
+  WebSocketFunctionName:
+    Value: !Ref WebSocketFunction
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  LinesTableName:
+    Value: !Ref LinesTable
+  EventsTableName:
+    Value: !Ref EventsTable
+  VesselsTableName:
+    Value: !Ref VesselsTable
+  IoTTopicFilter:
+    Value: !Ref IoTTopicFilter
+  UserPoolId:
+    Description: Cognito User Pool id
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito App Client id (SPA, no secret)
+    Value: !Ref UserPoolClient
+  CognitoDomain:
+    Description: Cognito Hosted UI domain (for Google OAuth redirect)
+    Value: !Sub "ae-sentinel-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com"
+  DocsUrl:
+    Description: Public Swagger UI
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/docs"
