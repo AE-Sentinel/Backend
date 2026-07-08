@@ -1,0 +1,404 @@
+"""Application repository.
+
+Stores mooring-line latest status, event history, alert history and WebSocket
+connection ids. Two interchangeable backends implement the same interface:
+
+- ``InMemoryAppRepository`` (default): keeps state in process. Ideal for local
+  runs, the publisher-simulator and the 2-week PoC. Seeds a few demo lines so
+  the REST endpoints return data before any IoT event arrives.
+- ``DynamoAppRepository``: used automatically when ``LINES_TABLE`` /
+  ``EVENTS_TABLE`` env vars are set.
+
+``get_repository()`` returns a process-wide singleton (persists across warm
+Lambda invocations).
+"""
+from __future__ import annotations
+
+from typing import List, Optional
+
+from common import config
+from common.errors import AppError, EVENT_NOT_FOUND
+from common.ids import utcnow_iso
+from models import records
+from models.records import AlertRecord, EventRecord, LineLayout, LineStatus
+
+
+# --- Demo seed data (in-memory backend only) ---------------------------------
+def _seed_lines() -> List[LineStatus]:
+    now = utcnow_iso()
+    layouts = {
+        "mooring-01": LineLayout(anchorX=120.0, anchorY=80.0, headingDeg=200.0),
+        "mooring-02": LineLayout(anchorX=180.0, anchorY=90.0, headingDeg=160.0),
+        "mooring-03": LineLayout(anchorX=150.0, anchorY=110.0, headingDeg=130.0),
+    }
+    return [
+        LineStatus(
+            lineId=line_id,
+            siteId="yard-a",
+            berthId="berth-01",
+            riskLevel=records.NORMAL,
+            riskScore=0.0,
+            updatedAt=now,
+            layout=layout,
+        )
+        for line_id, layout in layouts.items()
+    ]
+
+
+class InMemoryAppRepository:
+    """Process-local repository backend."""
+
+    def __init__(self, seed: bool = True):
+        self._lines: dict[str, LineStatus] = {}
+        self._events: dict[str, EventRecord] = {}
+        self._alerts: dict[str, AlertRecord] = {}
+        self._connections: set[str] = set()
+        self._seen_events: set[str] = set()
+        if seed:
+            for line in _seed_lines():
+                self._lines[line.lineId] = line
+
+    # --- idempotency ---
+    def is_duplicate(self, event_id: str) -> bool:
+        return event_id in self._seen_events
+
+    def mark_seen(self, event_id: str) -> None:
+        self._seen_events.add(event_id)
+
+    # --- lines ---
+    def upsert_line_status(self, line: LineStatus) -> None:
+        self._lines[line.lineId] = line
+
+    def get_line(self, line_id: str) -> Optional[LineStatus]:
+        return self._lines.get(line_id)
+
+    def list_lines(self) -> List[LineStatus]:
+        return sorted(self._lines.values(), key=lambda l: l.lineId)
+
+    def ensure_line(self, line_id: str, site_id: str, berth_id: str) -> LineStatus:
+        line = self._lines.get(line_id)
+        if line is None:
+            # Derive a stable pseudo-layout from the id so the physics engine
+            # always has an anchor even for lines we have not seen before.
+            h = abs(hash(line_id))
+            line = LineStatus(
+                lineId=line_id,
+                siteId=site_id,
+                berthId=berth_id,
+                riskLevel=records.NORMAL,
+                riskScore=0.0,
+                updatedAt=utcnow_iso(),
+                layout=LineLayout(
+                    anchorX=float(100 + h % 100),
+                    anchorY=float(80 + h % 60),
+                    headingDeg=float(h % 360),
+                ),
+            )
+            self._lines[line_id] = line
+        return line
+
+    # --- events ---
+    def put_event(self, event: EventRecord) -> None:
+        self._events[event.eventId] = event
+
+    def get_event(self, event_id: str) -> Optional[EventRecord]:
+        return self._events.get(event_id)
+
+    def list_events(
+        self,
+        line_id: Optional[str] = None,
+        risk_level: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[EventRecord]:
+        items = list(self._events.values())
+        if line_id:
+            items = [e for e in items if e.lineId == line_id]
+        if risk_level:
+            items = [e for e in items if e.riskLevel == risk_level]
+        items.sort(key=lambda e: e.createdAt, reverse=True)
+        return items[:limit]
+
+    def ack_event(self, event_id: str) -> EventRecord:
+        event = self._events.get(event_id)
+        if event is None:
+            raise AppError(EVENT_NOT_FOUND, f"eventId {event_id} was not found", 404)
+        event.acknowledged = True
+        event.acknowledgedAt = utcnow_iso()
+        return event
+
+    # --- alerts ---
+    def put_alert(self, alert: AlertRecord) -> None:
+        self._alerts[alert.alertId] = alert
+
+    def has_alert_for_event(self, event_id: str) -> bool:
+        return any(a.eventId == event_id for a in self._alerts.values())
+
+    def list_alerts(self, limit: int = 50) -> List[AlertRecord]:
+        items = sorted(self._alerts.values(), key=lambda a: a.sentAt, reverse=True)
+        return items[:limit]
+
+    # --- websocket connections ---
+    def add_connection(self, connection_id: str) -> None:
+        self._connections.add(connection_id)
+
+    def remove_connection(self, connection_id: str) -> None:
+        self._connections.discard(connection_id)
+
+    def list_connections(self) -> List[str]:
+        return list(self._connections)
+
+    # --- dashboard ---
+    def summary(self) -> dict:
+        lines = self.list_lines()
+        counts = {records.NORMAL: 0, records.CAUTION: 0, records.DANGER: 0}
+        for line in lines:
+            counts[line.riskLevel] = counts.get(line.riskLevel, 0) + 1
+        unacked = [
+            e for e in self._events.values()
+            if e.riskLevel == records.DANGER and not e.acknowledged
+        ]
+        return {
+            "totalLines": len(lines),
+            "riskCounts": counts,
+            "activeDangerEvents": len(unacked),
+            "totalEvents": len(self._events),
+            "totalAlerts": len(self._alerts),
+            "generatedAt": utcnow_iso(),
+        }
+
+
+class DynamoAppRepository(InMemoryAppRepository):
+    """DynamoDB-backed repository.
+
+    Overrides the durable line/event/alert operations to read and write
+    DynamoDB tables. Dedup relies on the event row itself being the marker.
+
+    WebSocket connection ids are persisted in ``CONNECTIONS_TABLE`` when it is
+    configured, so that connections registered by the WebSocket Lambda are
+    visible to the ingestion/orchestrator Lambda broadcasting risk updates. If
+    ``CONNECTIONS_TABLE`` is not set, connections fall back to the in-memory set
+    (single-process only).
+    """
+
+    def __init__(self):
+        super().__init__(seed=False)
+        import boto3
+
+        ddb = boto3.resource("dynamodb", region_name=config.AWS_REGION)
+        self._lines_tbl = ddb.Table(config.LINES_TABLE)
+        self._events_tbl = ddb.Table(config.EVENTS_TABLE)
+        self._alerts_tbl = ddb.Table(config.ALERTS_TABLE) if config.ALERTS_TABLE else None
+        self._connections_tbl = (
+            ddb.Table(config.CONNECTIONS_TABLE) if config.CONNECTIONS_TABLE else None
+        )
+
+    @staticmethod
+    def _to_item(d: dict) -> dict:
+        import json
+        from decimal import Decimal
+
+        return json.loads(json.dumps(d), parse_float=Decimal)
+
+    @staticmethod
+    def _from_item(d: dict):
+        import json
+        from decimal import Decimal
+
+        def default(o):
+            if isinstance(o, Decimal):
+                return float(o)
+            raise TypeError
+        return json.loads(json.dumps(d, default=default))
+
+    def is_duplicate(self, event_id: str) -> bool:
+        return self.get_event(event_id) is not None
+
+    def mark_seen(self, event_id: str) -> None:  # event row is the marker
+        return None
+
+    def upsert_line_status(self, line: LineStatus) -> None:
+        self._lines_tbl.put_item(Item=self._to_item(line.to_dict()))
+
+    def get_line(self, line_id: str) -> Optional[LineStatus]:
+        resp = self._lines_tbl.get_item(Key={"lineId": line_id})
+        item = resp.get("Item")
+        return _line_from_dict(self._from_item(item)) if item else None
+
+    def list_lines(self) -> List[LineStatus]:
+        items = self._lines_tbl.scan().get("Items", [])
+        lines = [_line_from_dict(self._from_item(i)) for i in items]
+        return sorted(lines, key=lambda l: l.lineId)
+
+    def ensure_line(self, line_id: str, site_id: str, berth_id: str) -> LineStatus:
+        line = self.get_line(line_id)
+        if line is None:
+            line = super().ensure_line(line_id, site_id, berth_id)
+            self.upsert_line_status(line)
+        return line
+
+    def put_event(self, event: EventRecord) -> None:
+        self._events_tbl.put_item(Item=self._to_item(event.to_dict()))
+
+    def get_event(self, event_id: str) -> Optional[EventRecord]:
+        resp = self._events_tbl.get_item(Key={"eventId": event_id})
+        item = resp.get("Item")
+        return _event_from_dict(self._from_item(item)) if item else None
+
+    def list_events(self, line_id=None, risk_level=None, limit=50) -> List[EventRecord]:
+        items = self._events_tbl.scan().get("Items", [])
+        events = [_event_from_dict(self._from_item(i)) for i in items]
+        if line_id:
+            events = [e for e in events if e.lineId == line_id]
+        if risk_level:
+            events = [e for e in events if e.riskLevel == risk_level]
+        events.sort(key=lambda e: e.createdAt, reverse=True)
+        return events[:limit]
+
+    def ack_event(self, event_id: str) -> EventRecord:
+        event = self.get_event(event_id)
+        if event is None:
+            raise AppError(EVENT_NOT_FOUND, f"eventId {event_id} was not found", 404)
+        event.acknowledged = True
+        event.acknowledgedAt = utcnow_iso()
+        self.put_event(event)
+        return event
+
+    def put_alert(self, alert: AlertRecord) -> None:
+        if self._alerts_tbl is not None:
+            self._alerts_tbl.put_item(Item=self._to_item(alert.to_dict()))
+
+    def has_alert_for_event(self, event_id: str) -> bool:
+        if self._alerts_tbl is None:
+            return False
+        from boto3.dynamodb.conditions import Attr
+
+        resp = self._alerts_tbl.scan(FilterExpression=Attr("eventId").eq(event_id), Limit=1)
+        return bool(resp.get("Items"))
+
+    def list_alerts(self, limit: int = 50) -> List[AlertRecord]:
+        if self._alerts_tbl is None:
+            return []
+        items = self._alerts_tbl.scan().get("Items", [])
+        alerts = [_alert_from_dict(self._from_item(i)) for i in items]
+        alerts.sort(key=lambda a: a.sentAt, reverse=True)
+        return alerts[:limit]
+
+    # --- websocket connections (persisted in DynamoDB) ---
+    def add_connection(self, connection_id: str) -> None:
+        if self._connections_tbl is None:
+            return super().add_connection(connection_id)
+        self._connections_tbl.put_item(
+            Item={"connectionId": connection_id, "connectedAt": utcnow_iso()}
+        )
+
+    def remove_connection(self, connection_id: str) -> None:
+        if self._connections_tbl is None:
+            return super().remove_connection(connection_id)
+        self._connections_tbl.delete_item(Key={"connectionId": connection_id})
+
+    def list_connections(self) -> List[str]:
+        if self._connections_tbl is None:
+            return super().list_connections()
+        connections: List[str] = []
+        scan_kwargs = {"ProjectionExpression": "connectionId"}
+        while True:
+            resp = self._connections_tbl.scan(**scan_kwargs)
+            connections.extend(i["connectionId"] for i in resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            scan_kwargs["ExclusiveStartKey"] = last_key
+        return connections
+
+    def summary(self) -> dict:
+        lines = self.list_lines()
+        counts = {records.NORMAL: 0, records.CAUTION: 0, records.DANGER: 0}
+        for line in lines:
+            counts[line.riskLevel] = counts.get(line.riskLevel, 0) + 1
+        events = self.list_events(limit=1000)
+        unacked = [e for e in events if e.riskLevel == records.DANGER and not e.acknowledged]
+        return {
+            "totalLines": len(lines),
+            "riskCounts": counts,
+            "activeDangerEvents": len(unacked),
+            "totalEvents": len(events),
+            "totalAlerts": len(self.list_alerts(limit=1000)),
+            "generatedAt": utcnow_iso(),
+        }
+
+
+# --- dict -> record rehydration (shared by DynamoDB backend) -----------------
+def _zone_from_dict(d):
+    if not d:
+        return None
+    return records.SnapbackZone(
+        radiusMeters=d["radiusMeters"],
+        polygon=[records.Point(x=p["x"], y=p["y"]) for p in d["polygon"]],
+    )
+
+
+def _line_from_dict(d: dict) -> LineStatus:
+    layout = d.get("layout", {})
+    return LineStatus(
+        lineId=d["lineId"],
+        siteId=d["siteId"],
+        berthId=d["berthId"],
+        riskLevel=d["riskLevel"],
+        riskScore=d["riskScore"],
+        updatedAt=d["updatedAt"],
+        layout=LineLayout(
+            anchorX=layout.get("anchorX", 0.0),
+            anchorY=layout.get("anchorY", 0.0),
+            headingDeg=layout.get("headingDeg", 0.0),
+        ),
+        lastEventId=d.get("lastEventId"),
+        snapbackZone=_zone_from_dict(d.get("snapbackZone")),
+        deviceOnline=d.get("deviceOnline", True),
+    )
+
+
+def _event_from_dict(d: dict) -> EventRecord:
+    return EventRecord(
+        eventId=d["eventId"],
+        traceId=d["traceId"],
+        lineId=d["lineId"],
+        siteId=d["siteId"],
+        berthId=d["berthId"],
+        riskLevel=d["riskLevel"],
+        riskScore=d["riskScore"],
+        classProbabilities=d.get("classProbabilities", {}),
+        modelVersion=d.get("modelVersion", ""),
+        occurredAt=d["occurredAt"],
+        createdAt=d["createdAt"],
+        features=d.get("features", {}),
+        context=d.get("context", {}),
+        snapbackZone=_zone_from_dict(d.get("snapbackZone")),
+        alertMessage=d.get("alertMessage"),
+        acknowledged=d.get("acknowledged", False),
+        acknowledgedAt=d.get("acknowledgedAt"),
+    )
+
+
+def _alert_from_dict(d: dict) -> AlertRecord:
+    return AlertRecord(
+        alertId=d["alertId"],
+        eventId=d["eventId"],
+        lineId=d["lineId"],
+        riskLevel=d["riskLevel"],
+        message=d["message"],
+        channel=d["channel"],
+        sentAt=d["sentAt"],
+        traceId=d["traceId"],
+        messageId=d.get("messageId"),
+    )
+
+
+# --- singleton ---------------------------------------------------------------
+_repository: Optional[InMemoryAppRepository] = None
+
+
+def get_repository() -> InMemoryAppRepository:
+    global _repository
+    if _repository is None:
+        _repository = DynamoAppRepository() if config.use_dynamodb() else InMemoryAppRepository()
+    return _repository

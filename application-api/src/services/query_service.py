@@ -1,0 +1,104 @@
+"""Read-side services backing the REST API.
+
+Per the contract, query/command REST paths respond from the repository
+(DynamoDB) only - they never call IoT or ML services directly.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from clients import sns_client
+from common.errors import AppError, LINE_NOT_FOUND
+from common.ids import new_alert_id, utcnow_iso
+from models import contracts, records
+from models.records import AlertRecord
+from services import realtime
+
+
+def list_lines(repo) -> list[dict]:
+    return [line.to_dict() for line in repo.list_lines()]
+
+
+def get_line(repo, line_id: str) -> dict:
+    line = repo.get_line(line_id)
+    if line is None:
+        raise AppError(LINE_NOT_FOUND, f"lineId {line_id} was not found", 404)
+    return line.to_dict()
+
+
+def list_events(
+    repo,
+    line_id: Optional[str] = None,
+    risk_level: Optional[str] = None,
+    limit: int = 50,
+) -> list[dict]:
+    if risk_level and risk_level not in records.RISK_LEVELS:
+        raise AppError("VALIDATION_ERROR", f"invalid riskLevel {risk_level!r}")
+    return [e.to_dict() for e in repo.list_events(line_id, risk_level, limit)]
+
+
+def get_event(repo, event_id: str) -> dict:
+    event = repo.get_event(event_id)
+    if event is None:
+        raise AppError("EVENT_NOT_FOUND", f"eventId {event_id} was not found", 404)
+    return event.to_dict()
+
+
+def ack_event(repo, event_id: str) -> dict:
+    return repo.ack_event(event_id).to_dict()
+
+
+def dashboard_summary(repo) -> dict:
+    summary = repo.summary()
+    summary["recentEvents"] = [e.to_dict() for e in repo.list_events(limit=5)]
+    return summary
+
+
+def send_test_alert(repo, line_id: Optional[str] = None) -> dict:
+    """Create a synthetic test alert (POST /v1/alerts/test).
+
+    Publishes to SNS and broadcasts an ``alert.sent`` message without running
+    the ML pipeline, so operators can verify the notification path end-to-end.
+    """
+    lines = repo.list_lines()
+    if line_id:
+        target = repo.get_line(line_id)
+        if target is None:
+            raise AppError(LINE_NOT_FOUND, f"lineId {line_id} was not found", 404)
+    elif lines:
+        target = lines[0]
+    else:
+        raise AppError(LINE_NOT_FOUND, "no lines available for a test alert", 404)
+
+    now = utcnow_iso()
+    message = f"[TEST] {target.lineId} 경보 발송 테스트입니다. 실제 대피 상황이 아닙니다."
+    message_id = sns_client.publish(subject=f"[AE-Sentinel][TEST] {target.lineId}", message=message)
+
+    alert = AlertRecord(
+        alertId=new_alert_id(),
+        eventId=f"test-{message_id}",
+        lineId=target.lineId,
+        riskLevel=records.DANGER,
+        message=message,
+        channel="TEST",
+        sentAt=now,
+        traceId=f"trc-test-{message_id}",
+        messageId=message_id,
+    )
+    repo.put_alert(alert)
+
+    realtime.push(
+        repo,
+        contracts.build_ws_message(
+            contracts.WS_ALERT_SENT,
+            alert.traceId,
+            {
+                "lineId": target.lineId,
+                "riskLevel": records.DANGER,
+                "riskScore": target.riskScore,
+                "alertMessage": message,
+            },
+            now,
+        ),
+    )
+    return alert.to_dict()
