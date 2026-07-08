@@ -20,7 +20,14 @@ from common import config
 from common.errors import AppError, EVENT_NOT_FOUND
 from common.ids import utcnow_iso
 from models import records
-from models.records import AlertRecord, EventRecord, LineLayout, LineStatus, VesselRecord
+from models.records import (
+    AlertRecord,
+    BollardRecord,
+    EventRecord,
+    LineLayout,
+    LineStatus,
+    VesselRecord,
+)
 
 
 # --- Demo seed data (in-memory backend only) ---------------------------------
@@ -40,25 +47,49 @@ def _seed_vessels() -> List[VesselRecord]:
     ]
 
 
+def _seed_bollards() -> List[BollardRecord]:
+    """Fixed shore bollards carrying the sensors — every 20 m along each berth."""
+    now = utcnow_iso()
+    out: List[BollardRecord] = []
+    n = 1
+    for berth_id in ("berth-01", "berth-02"):
+        for k in range(6):
+            out.append(
+                BollardRecord(
+                    bollardId=f"bollard-{n:02d}",
+                    siteId="yard-a",
+                    berthId=berth_id,
+                    positionM=float(k * 20),
+                    createdAt=now,
+                    updatedAt=now,
+                    label=f"B-{n:02d}",
+                )
+            )
+            n += 1
+    return out
+
+
 def _seed_lines() -> List[LineStatus]:
     now = utcnow_iso()
+    # (lineId, home bollard, berth, moored vessel, layout)
     specs = [
-        ("mooring-01", "vessel-01", LineLayout(120.0, 80.0, 200.0)),
-        ("mooring-02", "vessel-01", LineLayout(180.0, 90.0, 160.0)),
-        ("mooring-03", "vessel-02", LineLayout(150.0, 110.0, 130.0)),
+        ("mooring-01", "bollard-01", "berth-01", "vessel-01", LineLayout(120.0, 80.0, 200.0)),
+        ("mooring-02", "bollard-04", "berth-01", "vessel-01", LineLayout(180.0, 90.0, 160.0)),
+        ("mooring-03", "bollard-08", "berth-02", "vessel-02", LineLayout(150.0, 110.0, 130.0)),
     ]
     return [
         LineStatus(
             lineId=line_id,
             siteId="yard-a",
-            berthId="berth-01",
+            berthId=berth_id,
             riskLevel=records.NORMAL,
             riskScore=0.0,
             updatedAt=now,
             layout=layout,
+            bollardId=bollard_id,
             vesselId=vessel_id,
         )
-        for line_id, vessel_id, layout in specs
+        for line_id, bollard_id, berth_id, vessel_id, layout in specs
     ]
 
 
@@ -72,9 +103,12 @@ class InMemoryAppRepository:
         self._connections: set[str] = set()
         self._seen_events: set[str] = set()
         self._vessels: dict[str, VesselRecord] = {}
+        self._bollards: dict[str, BollardRecord] = {}
         if seed:
             for vessel in _seed_vessels():
                 self._vessels[vessel.vesselId] = vessel
+            for bollard in _seed_bollards():
+                self._bollards[bollard.bollardId] = bollard
             for line in _seed_lines():
                 self._lines[line.lineId] = line
 
@@ -132,6 +166,19 @@ class InMemoryAppRepository:
 
     def delete_vessel(self, vessel_id: str) -> bool:
         return self._vessels.pop(vessel_id, None) is not None
+
+    # --- bollards (fixed shore assets) ---
+    def put_bollard(self, bollard: BollardRecord) -> None:
+        self._bollards[bollard.bollardId] = bollard
+
+    def get_bollard(self, bollard_id: str) -> Optional[BollardRecord]:
+        return self._bollards.get(bollard_id)
+
+    def list_bollards(self) -> List[BollardRecord]:
+        return sorted(self._bollards.values(), key=lambda b: (b.berthId, b.positionM))
+
+    def delete_bollard(self, bollard_id: str) -> bool:
+        return self._bollards.pop(bollard_id, None) is not None
 
     # --- events ---
     def put_event(self, event: EventRecord) -> None:
@@ -209,6 +256,7 @@ class InMemoryAppRepository:
             "totalEvents": len(self._events),
             "totalAlerts": len(self._alerts),
             "totalVessels": len(self._vessels),
+            "totalBollards": len(self._bollards),
             "generatedAt": utcnow_iso(),
         }
 
@@ -235,6 +283,7 @@ class DynamoAppRepository(InMemoryAppRepository):
         self._events_tbl = ddb.Table(config.EVENTS_TABLE)
         self._alerts_tbl = ddb.Table(config.ALERTS_TABLE) if config.ALERTS_TABLE else None
         self._vessels_tbl = ddb.Table(config.VESSELS_TABLE) if config.VESSELS_TABLE else None
+        self._bollards_tbl = ddb.Table(config.BOLLARDS_TABLE) if config.BOLLARDS_TABLE else None
         self._connections_tbl = (
             ddb.Table(config.CONNECTIONS_TABLE) if config.CONNECTIONS_TABLE else None
         )
@@ -312,6 +361,32 @@ class DynamoAppRepository(InMemoryAppRepository):
             return False
         existed = self.get_vessel(vessel_id) is not None
         self._vessels_tbl.delete_item(Key={"vesselId": vessel_id})
+        return existed
+
+    # --- bollards ---
+    def put_bollard(self, bollard: BollardRecord) -> None:
+        if self._bollards_tbl is not None:
+            self._bollards_tbl.put_item(Item=self._to_item(bollard.to_dict()))
+
+    def get_bollard(self, bollard_id: str) -> Optional[BollardRecord]:
+        if self._bollards_tbl is None:
+            return None
+        resp = self._bollards_tbl.get_item(Key={"bollardId": bollard_id})
+        item = resp.get("Item")
+        return _bollard_from_dict(self._from_item(item)) if item else None
+
+    def list_bollards(self) -> List[BollardRecord]:
+        if self._bollards_tbl is None:
+            return []
+        items = self._bollards_tbl.scan().get("Items", [])
+        bollards = [_bollard_from_dict(self._from_item(i)) for i in items]
+        return sorted(bollards, key=lambda b: (b.berthId, b.positionM))
+
+    def delete_bollard(self, bollard_id: str) -> bool:
+        if self._bollards_tbl is None:
+            return False
+        existed = self.get_bollard(bollard_id) is not None
+        self._bollards_tbl.delete_item(Key={"bollardId": bollard_id})
         return existed
 
     def put_event(self, event: EventRecord) -> None:
@@ -421,6 +496,7 @@ class DynamoAppRepository(InMemoryAppRepository):
             "totalEvents": len(events),
             "totalAlerts": len(self.list_alerts(limit=1000)),
             "totalVessels": len(self.list_vessels()),
+            "totalBollards": len(self.list_bollards()),
             "generatedAt": utcnow_iso(),
         }
 
@@ -452,7 +528,21 @@ def _line_from_dict(d: dict) -> LineStatus:
         lastEventId=d.get("lastEventId"),
         snapbackZone=_zone_from_dict(d.get("snapbackZone")),
         deviceOnline=d.get("deviceOnline", True),
+        bollardId=d.get("bollardId"),
         vesselId=d.get("vesselId"),
+    )
+
+
+def _bollard_from_dict(d: dict) -> BollardRecord:
+    return BollardRecord(
+        bollardId=d["bollardId"],
+        siteId=d.get("siteId", ""),
+        berthId=d.get("berthId", ""),
+        positionM=float(d.get("positionM", 0.0)),
+        createdAt=d.get("createdAt", ""),
+        updatedAt=d.get("updatedAt", ""),
+        label=d.get("label"),
+        twinSlot=(int(d["twinSlot"]) if d.get("twinSlot") is not None else None),
     )
 
 

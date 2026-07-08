@@ -11,6 +11,12 @@ A single router Lambda serving all ``/v1`` routes plus self-hosted API docs.
     Alerts   GET              /v1/alerts            (query: limit)
              GET/DELETE       /v1/alerts/{alertId}
              POST             /v1/alerts/test
+    Vessels  GET/POST         /v1/vessels
+             GET/PUT/DELETE   /v1/vessels/{vesselId}
+             POST             /v1/vessels/{vesselId}/berthing   (접안: 라인 자동 귀속)
+             POST             /v1/vessels/{vesselId}/departure  (출항: 라인 해제)
+    Bollards GET/POST         /v1/bollards          (안벽 고정 센서 자산)
+             GET/PUT/DELETE   /v1/bollards/{bollardId}
     Docs     GET              /docs                 (Swagger UI)
              GET              /openapi.yaml         (OpenAPI spec)
 
@@ -111,6 +117,12 @@ def _route(event: dict, repo):
             return query_service.list_vessels(repo)
         if method == "POST":
             return command_service.create_vessel(repo, rest.parse_body(event))
+    # berthing workflow: attach/release mooring lines for a berthing session
+    if len(seg) == 3 and seg[0] == "vessels" and method == "POST":
+        if seg[2] == "berthing":
+            return command_service.berth_vessel(repo, seg[1], rest.parse_body(event))
+        if seg[2] == "departure":
+            return command_service.depart_vessel(repo, seg[1])
     if len(seg) == 2 and seg[0] == "vessels":
         vessel_id = seg[1]
         if method == "GET":
@@ -119,6 +131,21 @@ def _route(event: dict, repo):
             return command_service.update_vessel(repo, vessel_id, rest.parse_body(event))
         if method == "DELETE":
             return command_service.delete_vessel(repo, vessel_id)
+
+    # --- bollards (fixed shore assets carrying the sensors) ---
+    if seg == ["bollards"]:
+        if method == "GET":
+            return query_service.list_bollards(repo)
+        if method == "POST":
+            return command_service.create_bollard(repo, rest.parse_body(event))
+    if len(seg) == 2 and seg[0] == "bollards":
+        bollard_id = seg[1]
+        if method == "GET":
+            return query_service.get_bollard(repo, bollard_id)
+        if method == "PUT":
+            return command_service.update_bollard(repo, bollard_id, rest.parse_body(event))
+        if method == "DELETE":
+            return command_service.delete_bollard(repo, bollard_id)
 
     raise AppError(ROUTE_NOT_FOUND, f"no route for {method} /{'/'.join(seg)}", 404)
 

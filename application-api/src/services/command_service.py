@@ -11,14 +11,27 @@ from common.errors import (
     AppError,
     ALERT_NOT_FOUND,
     ALREADY_EXISTS,
+    BOLLARD_FULL,
+    BOLLARD_NOT_FOUND,
     EVENT_NOT_FOUND,
     LINE_NOT_FOUND,
     VALIDATION_ERROR,
     VESSEL_NOT_FOUND,
 )
+
+# Port-safety limit: at most this many mooring lines may share one bollard.
+MAX_LINES_PER_BOLLARD = 2
 from common.ids import new_event_id, new_id, new_trace_id, utcnow_iso
 from models import records
-from models.records import EventRecord, LineLayout, LineStatus, Point, SnapbackZone, VesselRecord
+from models.records import (
+    BollardRecord,
+    EventRecord,
+    LineLayout,
+    LineStatus,
+    Point,
+    SnapbackZone,
+    VesselRecord,
+)
 
 
 def _optnum(v) -> Optional[float]:
@@ -28,6 +41,15 @@ def _optnum(v) -> Optional[float]:
         return float(v)
     except (TypeError, ValueError):
         raise AppError(VALIDATION_ERROR, f"expected a number, got {v!r}")
+
+
+def _optint(v) -> Optional[int]:
+    if v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise AppError(VALIDATION_ERROR, f"expected an integer, got {v!r}")
 
 
 # --- helpers -----------------------------------------------------------------
@@ -67,25 +89,57 @@ def _layout(d, base: Optional[LineLayout] = None) -> LineLayout:
 
 
 # --- lines -------------------------------------------------------------------
+def _assign_bollard(repo, bollard_id: Optional[str], line_id: Optional[str] = None) -> Optional[str]:
+    """Validate a line's home bollard.
+
+    The bollard must exist and, per the port-safety limit, may hold at most
+    ``MAX_LINES_PER_BOLLARD`` mooring lines (``line_id`` is excluded so
+    re-saving an existing line does not count itself).
+    """
+    if not bollard_id:
+        return None
+    if repo.get_bollard(bollard_id) is None:
+        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    others = [
+        l for l in repo.list_lines() if l.bollardId == bollard_id and l.lineId != line_id
+    ]
+    if len(others) >= MAX_LINES_PER_BOLLARD:
+        raise AppError(
+            BOLLARD_FULL,
+            f"bollard {bollard_id} already holds {MAX_LINES_PER_BOLLARD} lines "
+            f"(port-safety limit); attach the line to another bollard",
+            409,
+        )
+    return bollard_id
+
+
 def create_line(repo, body: dict) -> dict:
-    _require(body, ["lineId", "siteId", "berthId"])
-    line_id = body["lineId"]
+    # lineId is optional: when omitted we mint one (mooring-xxxxxxxx), mirroring
+    # vessel/bollard creation. siteId/berthId are still required.
+    _require(body, ["siteId", "berthId"])
+    line_id = body.get("lineId") or new_id("mooring")
     if repo.get_line(line_id) is not None:
         raise AppError(ALREADY_EXISTS, f"lineId {line_id} already exists", 409)
     risk = body.get("riskLevel", records.NORMAL)
     _validate_risk(risk)
+    vessel_id = body.get("vesselId") or None
+    risk_score = float(body.get("riskScore", 0.0))
+    # An unmoored line (no vessel made fast) is never at risk.
+    if vessel_id is None:
+        risk, risk_score = records.NORMAL, 0.0
     line = LineStatus(
         lineId=line_id,
         siteId=body["siteId"],
         berthId=body["berthId"],
         riskLevel=risk,
-        riskScore=float(body.get("riskScore", 0.0)),
+        riskScore=risk_score,
         updatedAt=utcnow_iso(),
         layout=_layout(body.get("layout")),
         lastEventId=body.get("lastEventId"),
         snapbackZone=_parse_zone(body.get("snapbackZone")),
         deviceOnline=bool(body.get("deviceOnline", True)),
-        vesselId=body.get("vesselId") or None,
+        bollardId=_assign_bollard(repo, body.get("bollardId"), line_id),
+        vesselId=vessel_id,
     )
     repo.upsert_line_status(line)
     return line.to_dict()
@@ -112,8 +166,14 @@ def update_line(repo, line_id: str, body: dict) -> dict:
         line.lastEventId = body["lastEventId"]
     if "snapbackZone" in body:
         line.snapbackZone = _parse_zone(body["snapbackZone"])
+    if "bollardId" in body:
+        line.bollardId = _assign_bollard(repo, body["bollardId"], line_id)
     if "vesselId" in body:
         line.vesselId = body["vesselId"] or None
+    # An unmoored line (no vessel made fast) is never at risk.
+    if line.vesselId is None:
+        line.riskLevel = records.NORMAL
+        line.riskScore = 0.0
     line.updatedAt = utcnow_iso()
     repo.upsert_line_status(line)
     return line.to_dict()
@@ -241,3 +301,119 @@ def delete_vessel(repo, vessel_id: str) -> dict:
     if not repo.delete_vessel(vessel_id):
         raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
     return {"deleted": True, "vesselId": vessel_id}
+
+
+# --- bollards (fixed shore assets) --------------------------------------------
+def create_bollard(repo, body: dict) -> dict:
+    _require(body, ["siteId", "berthId"])
+    bollard_id = body.get("bollardId") or new_id("bollard")
+    if repo.get_bollard(bollard_id) is not None:
+        raise AppError(ALREADY_EXISTS, f"bollardId {bollard_id} already exists", 409)
+    now = utcnow_iso()
+    bollard = BollardRecord(
+        bollardId=bollard_id,
+        siteId=body["siteId"],
+        berthId=body["berthId"],
+        positionM=float(body.get("positionM", 0.0)),
+        createdAt=now,
+        updatedAt=now,
+        label=body.get("label") or None,
+        twinSlot=_optint(body.get("twinSlot")),
+    )
+    repo.put_bollard(bollard)
+    return bollard.to_dict()
+
+
+def update_bollard(repo, bollard_id: str, body: dict) -> dict:
+    bollard = repo.get_bollard(bollard_id)
+    if bollard is None:
+        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    for key in ("siteId", "berthId", "label"):
+        if key in body:
+            setattr(bollard, key, body[key])
+    if "positionM" in body:
+        bollard.positionM = float(body["positionM"])
+    if "twinSlot" in body:
+        bollard.twinSlot = _optint(body["twinSlot"])
+    bollard.updatedAt = utcnow_iso()
+    repo.put_bollard(bollard)
+    return bollard.to_dict()
+
+
+def delete_bollard(repo, bollard_id: str) -> dict:
+    if not repo.delete_bollard(bollard_id):
+        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    return {"deleted": True, "bollardId": bollard_id}
+
+
+# --- berthing workflow ---------------------------------------------------------
+# Sensors stay on shore bollards; a vessel is only *associated* with lines for
+# the duration of its berthing. These two commands are the whole operator
+# workflow: berth = one click to attach, depart = one click to release.
+def berth_vessel(repo, vessel_id: str, body: dict) -> dict:
+    """Attach a vessel to its mooring lines for this berthing session.
+
+    ``bollardIds`` (optional) pins the exact bollards holding the lines.
+    Otherwise every unassigned line on the vessel's berth is attached — the
+    "auto by berth window" behaviour an AIS/Port-MIS integration would drive.
+    """
+    vessel = repo.get_vessel(vessel_id)
+    if vessel is None:
+        raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
+    body = body or {}
+    berth_id = body.get("berthId") or vessel.berthId
+    if not berth_id:
+        raise AppError(VALIDATION_ERROR, "vessel has no berthId; pass berthId in the body")
+
+    bollard_ids = body.get("bollardIds")
+    if bollard_ids is not None and not isinstance(bollard_ids, list):
+        raise AppError(VALIDATION_ERROR, "bollardIds must be a list of bollard ids")
+
+    attached: list[str] = []
+    for line in repo.list_lines():
+        if bollard_ids is not None:
+            hit = line.bollardId in bollard_ids
+        else:
+            hit = line.berthId == berth_id and line.vesselId is None
+        if not hit:
+            continue
+        if line.vesselId not in (None, vessel_id):
+            raise AppError(
+                ALREADY_EXISTS,
+                f"line {line.lineId} is moored to vessel {line.vesselId}",
+                409,
+            )
+        line.vesselId = vessel_id
+        line.updatedAt = utcnow_iso()
+        repo.upsert_line_status(line)
+        attached.append(line.lineId)
+
+    vessel.berthId = berth_id
+    vessel.status = "BERTHED"
+    vessel.updatedAt = utcnow_iso()
+    repo.put_vessel(vessel)
+    return {"vessel": vessel.to_dict(), "attachedLineIds": attached}
+
+
+def depart_vessel(repo, vessel_id: str) -> dict:
+    """End the berthing session: release all lines and mark the vessel departed."""
+    vessel = repo.get_vessel(vessel_id)
+    if vessel is None:
+        raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
+
+    released: list[str] = []
+    for line in repo.list_lines():
+        if line.vesselId != vessel_id:
+            continue
+        # Line goes slack/unmoored → clear the vessel and reset risk to NORMAL.
+        line.vesselId = None
+        line.riskLevel = records.NORMAL
+        line.riskScore = 0.0
+        line.updatedAt = utcnow_iso()
+        repo.upsert_line_status(line)
+        released.append(line.lineId)
+
+    vessel.status = "DEPARTED"
+    vessel.updatedAt = utcnow_iso()
+    repo.put_vessel(vessel)
+    return {"vessel": vessel.to_dict(), "releasedLineIds": released}

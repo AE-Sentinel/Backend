@@ -52,7 +52,37 @@ class LineLayout:
 
 
 @dataclass
+class BollardRecord:
+    """A fixed quay-side bollard carrying an AE sensor (shore asset).
+
+    Sensors are installed once on shore bollards owned by the port operator —
+    never on visiting vessels (see docs/sensor-placement-decision.md).
+    ``positionM`` is the bollard's position along the quay in metres from the
+    berth's west end, which the digital twin uses for placement.
+    """
+
+    bollardId: str
+    siteId: str
+    berthId: str
+    positionM: float
+    createdAt: str
+    updatedAt: str
+    label: Optional[str] = None
+    twinSlot: Optional[int] = None  # bound digital-twin post number (1-based)
+
+    def to_dict(self) -> dict:
+        return _clean(asdict(self))
+
+
+@dataclass
 class LineStatus:
+    """Latest state of one mooring line as seen by its shore-bollard sensor.
+
+    ``bollardId`` is the sensor's permanent home (fixed shore asset).
+    ``vesselId`` is a berthing-session association only: it is set when a
+    vessel berths and the line is made fast, and cleared again on departure.
+    """
+
     lineId: str
     siteId: str
     berthId: str
@@ -63,7 +93,8 @@ class LineStatus:
     lastEventId: Optional[str] = None
     snapbackZone: Optional[SnapbackZone] = None
     deviceOnline: bool = True
-    vesselId: Optional[str] = None  # ship whose bollard carries this line's sensor
+    bollardId: Optional[str] = None  # permanent home bollard of this sensor
+    vesselId: Optional[str] = None  # transient: vessel moored on this line right now
 
     def to_dict(self) -> dict:
         return _clean(
@@ -78,6 +109,7 @@ class LineStatus:
                 "lastEventId": self.lastEventId,
                 "snapbackZone": self.snapbackZone.to_dict() if self.snapbackZone else None,
                 "deviceOnline": self.deviceOnline,
+                "bollardId": self.bollardId,
                 "vesselId": self.vesselId,
             }
         )
@@ -148,10 +180,12 @@ VESSEL_STATUSES = ("BERTHED", "APPROACHING", "DEPARTED")
 
 @dataclass
 class VesselRecord:
-    """A ship whose mooring bollards carry the AE sensors.
+    """A visiting ship. Carries no sensor hardware of its own.
 
-    ``lat``/``lon`` place the vessel marker on the map. Mooring lines reference
-    a vessel via ``LineStatus.vesselId``.
+    Sensors live on shore bollards; while the vessel is berthed its mooring
+    lines reference it via the transient ``LineStatus.vesselId`` association
+    (set by the berthing workflow, cleared on departure). ``lat``/``lon``
+    place the vessel marker on the map.
     """
 
     vesselId: str

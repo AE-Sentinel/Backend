@@ -8,7 +8,13 @@ from __future__ import annotations
 from typing import Optional
 
 from clients import sns_client
-from common.errors import AppError, ALERT_NOT_FOUND, LINE_NOT_FOUND, VESSEL_NOT_FOUND
+from common.errors import (
+    AppError,
+    ALERT_NOT_FOUND,
+    BOLLARD_NOT_FOUND,
+    LINE_NOT_FOUND,
+    VESSEL_NOT_FOUND,
+)
 from common.ids import new_alert_id, utcnow_iso
 from models import contracts, records
 from models.records import AlertRecord
@@ -74,6 +80,17 @@ def get_vessel(repo, vessel_id: str) -> dict:
     if vessel is None:
         raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
     return vessel.to_dict()
+
+
+def list_bollards(repo) -> list[dict]:
+    return [b.to_dict() for b in repo.list_bollards()]
+
+
+def get_bollard(repo, bollard_id: str) -> dict:
+    bollard = repo.get_bollard(bollard_id)
+    if bollard is None:
+        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    return bollard.to_dict()
 
 
 def send_test_alert(repo, line_id: Optional[str] = None) -> dict:

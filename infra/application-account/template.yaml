@@ -76,6 +76,7 @@ Globals:
         ALERTS_TABLE: !Ref AlertsTable
         CONNECTIONS_TABLE: !Ref ConnectionsTable
         VESSELS_TABLE: !Ref VesselsTable
+        BOLLARDS_TABLE: !Ref BollardsTable
         SNS_TOPIC_ARN: !Ref AlertsTopic
         SAGEMAKER_ENDPOINT: !Ref SageMakerEndpointName
         BEDROCK_MODEL_ID: !Ref BedrockModelId
@@ -144,6 +145,18 @@ Resources:
         - AttributeName: vesselId
           KeyType: HASH
 
+  BollardsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-bollards"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: bollardId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: bollardId
+          KeyType: HASH
+
   # -------------------------------------------------------------------------
   # SNS topic (worker evacuation alerts)
   # -------------------------------------------------------------------------
@@ -181,6 +194,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -223,6 +237,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -467,6 +482,8 @@ Outputs:
     Value: !Ref EventsTable
   VesselsTableName:
     Value: !Ref VesselsTable
+  BollardsTableName:
+    Value: !Ref BollardsTable
   IoTTopicFilter:
     Value: !Ref IoTTopicFilter
   UserPoolId:
