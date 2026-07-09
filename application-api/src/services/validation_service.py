@@ -13,15 +13,23 @@ from models.contracts import SCHEMA_VERSION, ValidatedFeatureEvent
 
 REQUIRED_ENVELOPE = ("schemaVersion", "eventType", "eventId", "traceId", "occurredAt", "payload")
 REQUIRED_PAYLOAD = ("siteId", "berthId", "lineId", "features", "context")
+# ae-feature-event.v2 — port-domain contact AE per-event schema.
 REQUIRED_FEATURES = (
-    "rms",
-    "peakAmplitude",
-    "energy",
-    "dominantFrequencyHz",
-    "riseTimeMs",
+    "amplitudeDbAe",
+    "freqLowKhz",
+    "freqHighKhz",
     "durationMs",
+    "hitCount",
+    "snrDb",
+    "signalType",
 )
-REQUIRED_CONTEXT = ("materialType", "tensionEstimateKn", "temperatureC", "humidityPct")
+REQUIRED_CONTEXT = ("ambientNoiseDb", "rainMmh", "windMps", "craneActive")
+VALID_SIGNAL_TYPES = (
+    "Low amplitude",
+    "Low to high frequency",
+    "Medium amplitude",
+    "High amplitude",
+)
 
 
 def _require(container: dict, keys: tuple, where: str) -> None:
@@ -74,11 +82,17 @@ def validate_feature_event(raw: Any, repo) -> ValidatedFeatureEvent:
     _require(context, REQUIRED_CONTEXT, "context")
 
     # Range checks (mirror the JSON Schema constraints).
-    for key in ("rms", "peakAmplitude", "energy", "dominantFrequencyHz", "riseTimeMs", "durationMs"):
+    for key in ("amplitudeDbAe", "freqLowKhz", "freqHighKhz", "durationMs", "hitCount", "snrDb"):
         _num(features, key, "features", minimum=0)
-    _num(context, "tensionEstimateKn", "context", minimum=0)
-    _num(context, "temperatureC", "context")
-    _num(context, "humidityPct", "context", minimum=0, maximum=100)
+    if features["signalType"] not in VALID_SIGNAL_TYPES:
+        raise AppError(
+            VALIDATION_ERROR,
+            f"features.signalType must be one of {', '.join(VALID_SIGNAL_TYPES)}",
+        )
+    _num(context, "ambientNoiseDb", "context", minimum=0)
+    _num(context, "rainMmh", "context", minimum=0)
+    _num(context, "windMps", "context", minimum=0)
+    _num(context, "craneActive", "context", minimum=0, maximum=1)
 
     validated = ValidatedFeatureEvent(
         eventId=event_id,

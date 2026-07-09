@@ -41,14 +41,19 @@ class ValidatedFeatureEvent:
     context: dict
 
 
-def build_inference_request(evt: ValidatedFeatureEvent, request_id: str) -> dict:
+def build_inference_request(
+    evt: ValidatedFeatureEvent, request_id: str, model_input: Optional[dict] = None
+) -> dict:
     """Assemble the Backend -> SageMaker request (inference-request.v1).
 
-    Only fields the model consumes are sent, combining ``features`` and the
-    scalar ``context`` values.
+    ``model_input`` overrides the feature set sent to the model — the port
+    window model passes its pre-assembled window vector here. When omitted
+    (legacy per-event models) the scalar fields in ``MODEL_INPUT_FIELDS`` are
+    pulled from ``features``/``context``.
     """
-    src = {**evt.features, **evt.context}
-    model_input = {f: src[f] for f in MODEL_INPUT_FIELDS if f in src}
+    if model_input is None:
+        src = {**evt.features, **evt.context}
+        model_input = {f: src[f] for f in MODEL_INPUT_FIELDS if f in src}
     return {
         "schemaVersion": SCHEMA_VERSION,
         "requestId": request_id,

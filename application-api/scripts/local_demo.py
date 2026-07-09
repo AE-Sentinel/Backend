@@ -23,7 +23,9 @@ def _repo_root() -> str:
 
 
 def _default_local_artifact() -> str | None:
-    candidate = os.path.join(_repo_root(), "ml", "training-pipeline", "artifacts", "latest", "model_artifact.json")
+    candidate = os.path.join(
+        _repo_root(), "ml", "training-pipeline", "artifacts", "port-latest", "model_artifact.json"
+    )
     return candidate if os.path.isfile(candidate) else None
 
 
@@ -49,27 +51,35 @@ for name in (
 
 
 from handlers import ingest, rest_api  # noqa: E402
-from services import demo_scenario_service  # noqa: E402
+
+# ae-feature-event.v2 per-event presets (calm 저진폭 → 파단 임박 고진폭 다중충격).
+_PRESETS = {
+    "calm": dict(signalType="Low amplitude", amplitudeDbAe=52.0, freqLowKhz=20.0,
+                 freqHighKhz=40.0, durationMs=0.8, hitCount=1, snrDb=15.0),
+    "danger": dict(signalType="High amplitude", amplitudeDbAe=92.0, freqLowKhz=20.0,
+                   freqHighKhz=185.0, durationMs=4.5, hitCount=32, snrDb=42.0),
+}
 
 
-def _envelope(event_id: str, line_id: str, features: dict, context: dict) -> dict:
+def _envelope(event_id: str, line_id: str, minute: float, preset: str) -> dict:
+    f = dict(_PRESETS[preset])
+    base = 7 * 3600  # 07:00:00 in seconds
+    secs = base + minute * 60
+    hh, rem = divmod(int(secs), 3600)
+    mm, ss = divmod(rem, 60)
+    occurred = f"2026-07-07T{hh:02d}:{mm:02d}:{ss:02d}.000Z"
     return {
         "schemaVersion": "1.0.0",
         "eventType": "ae.feature.detected",
         "eventId": event_id,
         "traceId": f"trc-{event_id}",
         "source": {"account": "iot", "service": "iot-rule", "deviceId": "esp32-01"},
-        "occurredAt": "2026-07-07T07:00:00.000Z",
-        "sentAt": "2026-07-07T07:00:00.120Z",
+        "occurredAt": occurred,
         "payload": {
-            "siteId": "yard-a",
-            "berthId": "berth-01",
-            "lineId": line_id,
-            "windowMs": 500,
-            "sampleRateHz": 20000,
-            "sequenceNo": 4182,
-            "features": features,
-            "context": context,
+            "siteId": "yard-a", "berthId": "berth-01", "lineId": line_id,
+            "features": f,
+            "context": {"ambientNoiseDb": 36.0, "rainMmh": 0.0, "windMps": 4.0,
+                        "craneActive": 0, "ropeMblKn": 700.0},
         },
     }
 
@@ -88,42 +98,34 @@ def _show(title: str, obj) -> None:
 
 
 def main() -> None:
-    scenarios = demo_scenario_service.build_demo_catalog()
-    normal = scenarios["normal"]
-    caution = scenarios["caution"]
-    danger = scenarios["danger"]
-
-    _show("DEMO scenario catalog", scenarios)
-
-    _show(
-        "INGEST normal event (mooring-01)",
-        ingest.handler(_envelope("evt-demo-normal", "mooring-01", normal["features"], normal["context"])),
-    )
-    _show(
-        "INGEST caution event (mooring-02)",
-        ingest.handler(_envelope("evt-demo-caution", "mooring-02", caution["features"], caution["context"])),
-    )
-    danger_result_1 = ingest.handler(
-        _envelope("evt-demo-danger-1", "mooring-03", danger["features"], danger["context"])
-    )
-    _show("INGEST danger event #1 (mooring-03)", danger_result_1)
-    danger_result_2 = ingest.handler(
-        _envelope("evt-demo-danger-2", "mooring-03", danger["features"], danger["context"])
-    )
-    _show("INGEST danger event #2 (mooring-03)", danger_result_2)
+    line = "mooring-03"
+    # A single line's event stream: calm 저진폭 다수 → 파단 임박 고진폭 다중충격.
+    # The window model warms up, then escalates NORMAL → CAUTION → DANGER.
+    plan = ["calm"] * 6 + ["danger"] * 8
+    last = None
+    for i, preset in enumerate(plan):
+        res = ingest.handler(_envelope(f"evt-demo-{i:02d}", line, minute=i * 2.0, preset=preset))
+        out = res.get("result", {})
+        level = out.get("riskLevel", "-")
+        tag = "(warming-up)" if out.get("modelVersion") == "warming-up" else ""
+        if level != last:
+            _show(
+                f"INGEST #{i} [{preset}] → {level} {tag}",
+                {k: out.get(k) for k in ("riskLevel", "riskScore", "modelVersion", "alertSent", "snapbackZone")},
+            )
+            last = level
 
     # Duplicate delivery is rejected.
     _show(
-        "INGEST duplicate danger event (should be REJECTED)",
-        ingest.handler(_envelope("evt-demo-danger-2", "mooring-03", danger["features"], danger["context"])),
+        "INGEST duplicate event (should be REJECTED)",
+        ingest.handler(_envelope("evt-demo-00", line, minute=0.0, preset="calm")),
     )
 
     _show("GET /v1/lines", _rest("GET", "/v1/lines"))
-    _show("GET /v1/lines/mooring-03", _rest("GET", "/v1/lines/mooring-03"))
+    _show("GET /v1/lines/mooring-03", _rest("GET", f"/v1/lines/{line}"))
     _show("GET /v1/events", _rest("GET", "/v1/events"))
     _show("GET /v1/dashboard/summary", _rest("GET", "/v1/dashboard/summary"))
-    _show("POST /v1/alerts/test", _rest("POST", "/v1/alerts/test", {"lineId": "mooring-02"}))
-    _show("POST /v1/events/evt-demo-danger-2/ack", _rest("POST", "/v1/events/evt-demo-danger-2/ack"))
+    _show("POST /v1/alerts/test", _rest("POST", "/v1/alerts/test", {"lineId": line}))
 
 
 if __name__ == "__main__":

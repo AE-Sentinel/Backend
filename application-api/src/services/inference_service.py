@@ -16,7 +16,7 @@ from common.ids import new_request_id, utcnow_iso
 from models import contracts, records
 from models.contracts import ValidatedFeatureEvent
 from models.records import EventRecord
-from services import alert_service, realtime, snapback_service
+from services import alert_service, realtime, snapback_service, window_features
 
 log = logging.getLogger(__name__)
 
@@ -99,10 +99,49 @@ def _apply_temporal_policy(repo, line_id: str, prediction: contracts.InferenceRe
     return prediction
 
 
+# Fallback rope MBL when neither an explicit tension nor a rope spec rides on
+# the event. Replace once Bollard/Line carries the moored line's rope MBL.
+NOMINAL_MBL_KN = 600.0
+
+
+def _tension_estimate(context: dict, risk_score: float) -> float:
+    """Estimate line tension (kN) for the snap-back energy proxy.
+
+    Priority: explicit ``tensionEstimateKn`` (e.g. a load cell) → rope MBL ×
+    risk-mapped fraction (DANGER ≈ ≥70% MBL) → nominal MBL fallback.
+    """
+    explicit = context.get("tensionEstimateKn")
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    mbl = float(context.get("ropeMblKn", NOMINAL_MBL_KN) or NOMINAL_MBL_KN)
+    fraction = 0.5 + 0.4 * max(0.0, min(1.0, float(risk_score)))
+    return fraction * mbl
+
+
+def _warming_up_prediction() -> contracts.InferenceResponse:
+    """No verdict yet — the line has too few events to form a window."""
+    return contracts.InferenceResponse(
+        riskLevel=records.NORMAL,
+        riskScore=0.0,
+        classProbabilities={records.NORMAL: 1.0, records.CAUTION: 0.0, records.DANGER: 0.0},
+        modelVersion="warming-up",
+        inferenceMs=0.0,
+    )
+
+
 def run(repo, evt: ValidatedFeatureEvent) -> dict:
-    """Execute the full inference -> store -> notify pipeline for one event."""
-    request = contracts.build_inference_request(evt, new_request_id())
-    prediction = contracts.InferenceResponse.from_dict(sagemaker_client.invoke(request))
+    """Execute the full inference -> store -> notify pipeline for one event.
+
+    The model scores the recent event *window* on the line, so we assemble the
+    last-W events (window_features) into the request. A line with fewer than
+    ``MIN_EVENTS`` events is 'warming up' and reports NORMAL without a model call.
+    """
+    model_input = window_features.assemble(repo, evt)
+    if model_input is None:
+        prediction = _warming_up_prediction()
+    else:
+        request = contracts.build_inference_request(evt, new_request_id(), model_input)
+        prediction = contracts.InferenceResponse.from_dict(sagemaker_client.invoke(request))
     prediction = _apply_temporal_policy(repo, evt.lineId, prediction)
 
     line = repo.ensure_line(evt.lineId, evt.siteId, evt.berthId)
@@ -111,7 +150,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
     if prediction.riskLevel == records.DANGER:
         zone = snapback_service.compute_zone(
             line,
-            tension_kn=evt.context.get("tensionEstimateKn", 0.0),
+            tension_kn=_tension_estimate(evt.context, prediction.riskScore),
             risk_score=prediction.riskScore,
         )
 
