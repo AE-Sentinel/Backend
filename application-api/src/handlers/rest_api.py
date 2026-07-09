@@ -17,6 +17,7 @@ A single router Lambda serving all ``/v1`` routes plus self-hosted API docs.
              POST             /v1/vessels/{vesselId}/departure  (출항: 라인 해제)
     Bollards GET/POST         /v1/bollards          (안벽 고정 센서 자산)
              GET/PUT/DELETE   /v1/bollards/{bollardId}
+             POST             /v1/bollards/{bollardId}/sensor  (첫 1회 센서 연동/가상 모드)
     Docs     GET              /docs                 (Swagger UI)
              GET              /openapi.yaml         (OpenAPI spec)
 
@@ -138,6 +139,9 @@ def _route(event: dict, repo):
             return query_service.list_bollards(repo)
         if method == "POST":
             return command_service.create_bollard(repo, rest.parse_body(event))
+    # one-time sensor onboarding (첫 1회 센서 연동 / 가상 모드 선택)
+    if len(seg) == 3 and seg[0] == "bollards" and seg[2] == "sensor" and method == "POST":
+        return command_service.provision_bollard_sensor(repo, seg[1], rest.parse_body(event))
     if len(seg) == 2 and seg[0] == "bollards":
         bollard_id = seg[1]
         if method == "GET":

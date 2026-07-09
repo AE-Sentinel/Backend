@@ -70,6 +70,23 @@ cd backend/application-api
 python3 scripts/local_demo.py
 ```
 
+학습된 로컬 모델 artifact를 쓰고 싶다면 `LOCAL_ML_MODEL_PATH`를 설정한다.
+
+```bash
+cd backend/application-api
+LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/latest/model_artifact.json \
+python3 scripts/local_demo.py
+```
+
+XGBoost 후보 런타임까지 같이 보고 싶다면 `LOCAL_ML_MODEL_VARIANT`를 추가한다.
+
+```bash
+cd backend/application-api
+LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/latest/model_artifact.json \
+LOCAL_ML_MODEL_VARIANT=xgboost_candidate \
+python3 scripts/local_demo.py
+```
+
 ## 환경변수 (실제 AWS 연동 시)
 
 | 변수 | 용도 |
@@ -79,6 +96,8 @@ python3 scripts/local_demo.py
 | `WEBSOCKET_ENDPOINT` | 실시간 push 콜백 엔드포인트 (`CONNECTIONS_TABLE`와 함께 설정) |
 | `SAGEMAKER_ENDPOINT` | 추론 엔드포인트 (동일 계정) |
 | `SAGEMAKER_ASSUME_ROLE_ARN` | (선택) 엔드포인트가 다른 계정일 때만 필요. 단일 팀 계정에선 공란 |
+| `LOCAL_ML_MODEL_PATH` | (로컬 전용) training-pipeline이 만든 JSON artifact 경로 |
+| `LOCAL_ML_MODEL_VARIANT` | (로컬 전용) `hybrid` 또는 `xgboost_candidate` |
 | `SNS_TOPIC_ARN` | 작업자 경보 발송 토픽 |
 | `BEDROCK_MODEL_ID` | 경보 문장 생성 모델 |
 | `AWS_REGION` | 기본 `ap-northeast-2` |

@@ -51,6 +51,16 @@ class LineLayout:
     headingDeg: float
 
 
+# Sensor provisioning modes: a freshly added bollard is PENDING until the
+# operator either pairs a physical AE sensor (DEVICE) or opts into simulated
+# readings (VIRTUAL). One-time onboarding; only VIRTUAL→DEVICE may follow
+# (installing real hardware later).
+SENSOR_PENDING = "PENDING"
+SENSOR_DEVICE = "DEVICE"
+SENSOR_VIRTUAL = "VIRTUAL"
+SENSOR_MODES = (SENSOR_PENDING, SENSOR_DEVICE, SENSOR_VIRTUAL)
+
+
 @dataclass
 class BollardRecord:
     """A fixed quay-side bollard carrying an AE sensor (shore asset).
@@ -59,6 +69,9 @@ class BollardRecord:
     never on visiting vessels (see docs/sensor-placement-decision.md).
     ``positionM`` is the bollard's position along the quay in metres from the
     berth's west end, which the digital twin uses for placement.
+
+    ``sensorMode`` is the one-time onboarding state (PENDING → DEVICE|VIRTUAL);
+    mooring lines may only attach to a provisioned (non-PENDING) bollard.
     """
 
     bollardId: str
@@ -69,6 +82,13 @@ class BollardRecord:
     updatedAt: str
     label: Optional[str] = None
     twinSlot: Optional[int] = None  # bound digital-twin post number (1-based)
+    sensorMode: str = SENSOR_PENDING
+    sensorId: Optional[str] = None  # physical AE sensor id (DEVICE mode)
+    sensorBoundAt: Optional[str] = None
+
+    @property
+    def provisioned(self) -> bool:
+        return self.sensorMode != SENSOR_PENDING
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))

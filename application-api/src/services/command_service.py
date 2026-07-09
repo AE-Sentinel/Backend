@@ -12,15 +12,16 @@ from common.errors import (
     ALERT_NOT_FOUND,
     ALREADY_EXISTS,
     BOLLARD_FULL,
+    BOLLARD_IN_USE,
     BOLLARD_NOT_FOUND,
+    BOLLARD_NOT_PROVISIONED,
     EVENT_NOT_FOUND,
+    LINE_MOORED,
     LINE_NOT_FOUND,
+    SENSOR_ALREADY_BOUND,
     VALIDATION_ERROR,
     VESSEL_NOT_FOUND,
 )
-
-# Port-safety limit: at most this many mooring lines may share one bollard.
-MAX_LINES_PER_BOLLARD = 2
 from common.ids import new_event_id, new_id, new_trace_id, utcnow_iso
 from models import records
 from models.records import (
@@ -32,6 +33,9 @@ from models.records import (
     SnapbackZone,
     VesselRecord,
 )
+
+# Port-safety limit: at most this many mooring lines may share one bollard.
+MAX_LINES_PER_BOLLARD = 2
 
 
 def _optnum(v) -> Optional[float]:
@@ -92,14 +96,23 @@ def _layout(d, base: Optional[LineLayout] = None) -> LineLayout:
 def _assign_bollard(repo, bollard_id: Optional[str], line_id: Optional[str] = None) -> Optional[str]:
     """Validate a line's home bollard.
 
-    The bollard must exist and, per the port-safety limit, may hold at most
-    ``MAX_LINES_PER_BOLLARD`` mooring lines (``line_id`` is excluded so
-    re-saving an existing line does not count itself).
+    The bollard must exist, must have finished its one-time sensor onboarding
+    (DEVICE or VIRTUAL — never PENDING) and, per the port-safety limit, may
+    hold at most ``MAX_LINES_PER_BOLLARD`` mooring lines (``line_id`` is
+    excluded so re-saving an existing line does not count itself).
     """
     if not bollard_id:
         return None
-    if repo.get_bollard(bollard_id) is None:
+    bollard = repo.get_bollard(bollard_id)
+    if bollard is None:
         raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    if not bollard.provisioned:
+        raise AppError(
+            BOLLARD_NOT_PROVISIONED,
+            f"bollard {bollard_id} has no sensor bound yet; complete the one-time "
+            f"sensor provisioning (DEVICE or VIRTUAL) before attaching lines",
+            409,
+        )
     others = [
         l for l in repo.list_lines() if l.bollardId == bollard_id and l.lineId != line_id
     ]
@@ -166,7 +179,16 @@ def update_line(repo, line_id: str, body: dict) -> dict:
         line.lastEventId = body["lastEventId"]
     if "snapbackZone" in body:
         line.snapbackZone = _parse_zone(body["snapbackZone"])
-    if "bollardId" in body:
+    if "bollardId" in body and (body["bollardId"] or None) != line.bollardId:
+        # A line under mooring load cannot be re-routed to another bollard —
+        # the vessel must depart (releasing the line) first.
+        if line.vesselId is not None:
+            raise AppError(
+                LINE_MOORED,
+                f"line {line_id} is moored to vessel {line.vesselId}; "
+                f"depart the vessel before remapping its bollard",
+                409,
+            )
         line.bollardId = _assign_bollard(repo, body["bollardId"], line_id)
     if "vesselId" in body:
         line.vesselId = body["vesselId"] or None
@@ -304,12 +326,31 @@ def delete_vessel(repo, vessel_id: str) -> dict:
 
 
 # --- bollards (fixed shore assets) --------------------------------------------
+def _sensor_binding(body: dict) -> tuple[str, Optional[str]]:
+    """Validate a (sensorMode, sensorId) pair from a request body."""
+    mode = body.get("sensorMode") or records.SENSOR_PENDING
+    if mode not in records.SENSOR_MODES:
+        raise AppError(
+            VALIDATION_ERROR, f"invalid sensorMode {mode!r} (PENDING|DEVICE|VIRTUAL)"
+        )
+    sensor_id = (body.get("sensorId") or "").strip() or None
+    if mode == records.SENSOR_DEVICE and not sensor_id:
+        raise AppError(VALIDATION_ERROR, "DEVICE mode requires a sensorId")
+    if mode != records.SENSOR_DEVICE:
+        sensor_id = None
+    return mode, sensor_id
+
+
 def create_bollard(repo, body: dict) -> dict:
     _require(body, ["siteId", "berthId"])
     bollard_id = body.get("bollardId") or new_id("bollard")
     if repo.get_bollard(bollard_id) is not None:
         raise AppError(ALREADY_EXISTS, f"bollardId {bollard_id} already exists", 409)
     now = utcnow_iso()
+    # The one-time sensor onboarding may happen right at creation (실센서 연동
+    # 또는 가상 모드 선택); otherwise the bollard stays PENDING until
+    # POST /v1/bollards/{id}/sensor completes it.
+    mode, sensor_id = _sensor_binding(body)
     bollard = BollardRecord(
         bollardId=bollard_id,
         siteId=body["siteId"],
@@ -319,7 +360,48 @@ def create_bollard(repo, body: dict) -> dict:
         updatedAt=now,
         label=body.get("label") or None,
         twinSlot=_optint(body.get("twinSlot")),
+        sensorMode=mode,
+        sensorId=sensor_id,
+        sensorBoundAt=now if mode != records.SENSOR_PENDING else None,
     )
+    repo.put_bollard(bollard)
+    return bollard.to_dict()
+
+
+def provision_bollard_sensor(repo, bollard_id: str, body: dict) -> dict:
+    """One-time sensor onboarding for a bollard (첫 1회 센서 연동).
+
+    PENDING → DEVICE(sensorId 필수) 또는 VIRTUAL. The only later transition is
+    VIRTUAL → DEVICE (실물 센서를 나중에 설치하는 경우); a DEVICE binding is
+    final and re-provisioning is refused with ``SENSOR_ALREADY_BOUND``.
+    """
+    bollard = repo.get_bollard(bollard_id)
+    if bollard is None:
+        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
+    body = body or {}
+    if not body.get("sensorMode"):
+        raise AppError(VALIDATION_ERROR, "sensorMode is required (DEVICE|VIRTUAL)")
+    mode, sensor_id = _sensor_binding(body)
+    if mode == records.SENSOR_PENDING:
+        raise AppError(VALIDATION_ERROR, "sensorMode must be DEVICE or VIRTUAL")
+    if bollard.sensorMode == records.SENSOR_DEVICE:
+        raise AppError(
+            SENSOR_ALREADY_BOUND,
+            f"bollard {bollard_id} is already bound to sensor {bollard.sensorId}; "
+            f"sensor provisioning is one-time",
+            409,
+        )
+    if bollard.sensorMode == records.SENSOR_VIRTUAL and mode == records.SENSOR_VIRTUAL:
+        raise AppError(
+            SENSOR_ALREADY_BOUND,
+            f"bollard {bollard_id} already runs in VIRTUAL mode; "
+            f"only a VIRTUAL→DEVICE upgrade is allowed",
+            409,
+        )
+    bollard.sensorMode = mode
+    bollard.sensorId = sensor_id
+    bollard.sensorBoundAt = utcnow_iso()
+    bollard.updatedAt = bollard.sensorBoundAt
     repo.put_bollard(bollard)
     return bollard.to_dict()
 
@@ -341,6 +423,17 @@ def update_bollard(repo, bollard_id: str, body: dict) -> dict:
 
 
 def delete_bollard(repo, bollard_id: str) -> dict:
+    # A bollard is a sensor's permanent home: deleting one that still carries
+    # lines would leave dangling bollardId references, so refuse until the
+    # operator remaps or deletes those lines.
+    holders = [l.lineId for l in repo.list_lines() if l.bollardId == bollard_id]
+    if holders:
+        raise AppError(
+            BOLLARD_IN_USE,
+            f"bollard {bollard_id} still carries line(s) {', '.join(sorted(holders))}; "
+            f"remap or delete them first",
+            409,
+        )
     if not repo.delete_bollard(bollard_id):
         raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
     return {"deleted": True, "bollardId": bollard_id}
@@ -369,7 +462,9 @@ def berth_vessel(repo, vessel_id: str, body: dict) -> dict:
     if bollard_ids is not None and not isinstance(bollard_ids, list):
         raise AppError(VALIDATION_ERROR, "bollardIds must be a list of bollard ids")
 
-    attached: list[str] = []
+    # Two passes — validate everything first, then mutate — so a conflict on
+    # one line cannot leave a half-attached berthing behind.
+    targets: list = []
     for line in repo.list_lines():
         if bollard_ids is not None:
             hit = line.bollardId in bollard_ids
@@ -383,6 +478,10 @@ def berth_vessel(repo, vessel_id: str, body: dict) -> dict:
                 f"line {line.lineId} is moored to vessel {line.vesselId}",
                 409,
             )
+        targets.append(line)
+
+    attached: list[str] = []
+    for line in targets:
         line.vesselId = vessel_id
         line.updatedAt = utcnow_iso()
         repo.upsert_line_status(line)

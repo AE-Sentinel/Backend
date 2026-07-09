@@ -48,12 +48,23 @@ def _seed_vessels() -> List[VesselRecord]:
 
 
 def _seed_bollards() -> List[BollardRecord]:
-    """Fixed shore bollards carrying the sensors — every 20 m along each berth."""
+    """Fixed shore bollards carrying the sensors — every 20 m along each berth.
+
+    Seeds cover all three onboarding states: berth-01 posts run real sensors
+    (DEVICE), berth-02 posts 07-09 run simulated (VIRTUAL) and 10-12 are still
+    awaiting their one-time sensor provisioning (PENDING).
+    """
     now = utcnow_iso()
     out: List[BollardRecord] = []
     n = 1
     for berth_id in ("berth-01", "berth-02"):
         for k in range(6):
+            if n <= 6:
+                mode, sensor_id, bound = records.SENSOR_DEVICE, f"ae-{n:04d}", now
+            elif n <= 9:
+                mode, sensor_id, bound = records.SENSOR_VIRTUAL, None, now
+            else:
+                mode, sensor_id, bound = records.SENSOR_PENDING, None, None
             out.append(
                 BollardRecord(
                     bollardId=f"bollard-{n:02d}",
@@ -63,6 +74,9 @@ def _seed_bollards() -> List[BollardRecord]:
                     createdAt=now,
                     updatedAt=now,
                     label=f"B-{n:02d}",
+                    sensorMode=mode,
+                    sensorId=sensor_id,
+                    sensorBoundAt=bound,
                 )
             )
             n += 1
@@ -543,6 +557,9 @@ def _bollard_from_dict(d: dict) -> BollardRecord:
         updatedAt=d.get("updatedAt", ""),
         label=d.get("label"),
         twinSlot=(int(d["twinSlot"]) if d.get("twinSlot") is not None else None),
+        sensorMode=d.get("sensorMode", records.SENSOR_PENDING),
+        sensorId=d.get("sensorId"),
+        sensorBoundAt=d.get("sensorBoundAt"),
     )
 
 

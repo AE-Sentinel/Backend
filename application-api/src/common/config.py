@@ -55,6 +55,7 @@ BOLLARDS_TABLE = _get("BOLLARDS_TABLE")
 # --- ML inference (same team account; AssumeRole only if endpoint is elsewhere)
 SAGEMAKER_ENDPOINT = _get("SAGEMAKER_ENDPOINT")
 SAGEMAKER_ASSUME_ROLE_ARN = _get("SAGEMAKER_ASSUME_ROLE_ARN")
+LOCAL_ML_MODEL_PATH = _get("LOCAL_ML_MODEL_PATH")
 
 # --- Notification / realtime -------------------------------------------------
 SNS_TOPIC_ARN = _get("SNS_TOPIC_ARN")
@@ -73,6 +74,10 @@ def use_dynamodb() -> bool:
 
 def use_sagemaker() -> bool:
     return bool(SAGEMAKER_ENDPOINT)
+
+
+def use_local_ml_model() -> bool:
+    return bool(LOCAL_ML_MODEL_PATH)
 
 
 def use_sns() -> bool:
