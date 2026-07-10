@@ -11,11 +11,14 @@ IoT에서 올라온 AE feature event를 검증하고, ML 추론을 오케스트�
 ## 실시간 파이프라인
 
 ```text
-IoT Rule ─▶ ingest ─▶ validate ─▶ inference(SageMaker) ─┬─ NORMAL/CAUTION ─▶ 상태 저장 + WS push
-                                                        └─ DANGER ─▶ snapback(물리) ─▶ alert(SNS) ─▶ WS push
+IoT ─▶ ingest ─▶ validate(v2) ─▶ 윈도 조립(직전 W개) ─▶ 추론(로컬 XGBoost | SageMaker)
+                                    │                     └─ 3개 미만 → warming-up(NORMAL)
+                                    └─ 시간축 정책 ─┬─ NORMAL/CAUTION ─▶ 상태 저장 + WS push
+                                                    └─ DANGER ─▶ snapback(물리) ─▶ alert(SNS) ─▶ WS push
 ```
 
 - 검증 성공 이벤트만 내부로 전달하고, `eventId` 기준으로 idempotency를 보장한다.
+- 모델은 개별 이벤트가 아니라 **최근 W개 이벤트 윈도**를 분류한다(warming-up 단락 포함).
 - `DANGER`일 때만 물리 엔진이 반경 · 폴리곤을 계산하고 SNS 경보를 발송한다.
 - Bedrock은 좌표를 계산하지 않고 경보 문장만 생성한다(미설정 시 템플릿 문장).
 
@@ -48,16 +51,9 @@ tests/
 
 ## REST API (`/v1`)
 
-| Method | Path | 설명 |
-| --- | --- | --- |
-| `GET` | `/v1/lines` | 전체 계류삭 최신 상태 |
-| `GET` | `/v1/lines/{lineId}` | 특정 계류삭 상세 |
-| `GET` | `/v1/events` | 이벤트 이력 (query: `lineId`, `riskLevel`, `limit`) |
-| `GET` | `/v1/events/{eventId}` | 이벤트 상세 |
-| `GET` | `/v1/dashboard/summary` | 대시보드 요약 통계 |
-| `POST` | `/v1/alerts/test` | 테스트 경보 (body: `{"lineId"?}`) |
-| `POST` | `/v1/events/{eventId}/ack` | 경보 확인 처리 |
-
+전체 엔드포인트(lines · events · alerts · vessels+접안/출항 · bollards+센서 온보딩 ·
+dashboard)와 요청/응답 스키마·에러 코드는 **[레포 루트 README](../README.md)** 의
+REST API 레퍼런스를 참조한다. 스웨거 UI는 배포 후 `GET /docs`.
 응답은 계약의 표준 envelope를 따른다: `{ requestId, timestamp, data, error }`.
 
 ## 로컬 실행 (AWS 불필요)
@@ -70,22 +66,25 @@ cd backend/application-api
 python3 scripts/local_demo.py
 ```
 
-학습된 로컬 모델 artifact를 쓰고 싶다면 `LOCAL_ML_MODEL_PATH`를 설정한다.
+학습된 로컬 모델 artifact를 쓰고 싶다면 `LOCAL_ML_MODEL_PATH`에 **윈도 XGBoost**
+아티팩트를 지정한다(현행 모델).
 
 ```bash
 cd backend/application-api
-LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/latest/model_artifact.json \
+LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/port-latest/model_artifact.json \
 python3 scripts/local_demo.py
 ```
 
-XGBoost 후보 런타임까지 같이 보고 싶다면 `LOCAL_ML_MODEL_VARIANT`를 추가한다.
+데이터셋 위험 세션을 그대로 재생해 DANGER 승격·알림까지 검증하려면:
 
 ```bash
-cd backend/application-api
-LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/latest/model_artifact.json \
-LOCAL_ML_MODEL_VARIANT=xgboost_candidate \
-python3 scripts/local_demo.py
+PYTHONPATH=<repo>/.vendor_ml \
+python3 scripts/replay_session.py --src ~/Downloads/port_bollard_ae_dataset.csv
 ```
+
+> 레거시 proxy 아티팩트(`artifacts/latest/`, hybrid)는 `LOCAL_ML_MODEL_VARIANT`
+> (`hybrid`/`xgboost_candidate`)로 변형을 고를 수 있으나 현행 방법이 아니다
+> (배경: [보관 문서](https://github.com/AWS-PBL-6/docs/blob/main/docs/archive/README.md)).
 
 ## 환경변수 (실제 AWS 연동 시)
 
