@@ -13,8 +13,9 @@ region = "ap-northeast-2"
 capabilities = "CAPABILITY_IAM"
 resolve_s3 = true
 confirm_changeset = false
-# Optional parameter overrides (uncomment/fill as services come online):
-# parameter_overrides = "SageMakerEndpointName=ae-sentinel-endpoint BedrockModelId=anthropic.claude-3-haiku-20240307-v1:0 AlertEmail=team@example.com"
+# Live SageMaker endpoint (port-window XGBoost). Keep set so redeploys don't
+# revert the inference path to the built-in mock classifier.
+parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window"
 
 [default.sync.parameters]
 watch = false
