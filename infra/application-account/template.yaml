@@ -32,6 +32,12 @@ Parameters:
     Type: String
     Default: "aesentinel/+/features"
     Description: MQTT topic filter the IoT Rule listens on for AE feature events.
+  PiezoTopicFilter:
+    Type: String
+    Default: "aesentinel/+/piezo"
+    Description: >
+      MQTT topic filter for the piezoelectric (frequency-only) sensor. The
+      piezo adapter Lambda converts these readings into the AE feature contract.
   WebSocketStageName:
     Type: String
     Default: "prod"
@@ -218,6 +224,55 @@ Resources:
           Properties:
             AwsIotSqlVersion: "2016-03-23"
             Sql: !Sub "SELECT * FROM '${IoTTopicFilter}'"
+
+  # -------------------------------------------------------------------------
+  # Lambda: piezo adapter (frequency-only sensor -> AE feature contract)
+  # Real hardware is a piezoelectric sensor reporting only the mooring line's
+  # structural vibration frequency (Hz). This function converts each reading
+  # (taut-cable T ∝ f² -> load ratio -> AE feature proxies) and runs the SAME
+  # validate -> inference -> snapback -> alert pipeline as IngestFunction.
+  # -------------------------------------------------------------------------
+  PiezoIngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingest-piezo"
+      CodeUri: ../../application-api/src
+      Handler: handlers.piezo.handler
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
+        - Statement:
+            - Sid: SnsPublish
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertsTopic
+            - Sid: SagemakerInvoke
+              Effect: Allow
+              Action: sagemaker:InvokeEndpoint
+              Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/*"
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*"
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+      Events:
+        IotPiezo:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            Sql: !Sub "SELECT * FROM '${PiezoTopicFilter}'"
 
   # -------------------------------------------------------------------------
   # Lambda: REST API router (all /v1 routes)
