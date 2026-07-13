@@ -6,7 +6,7 @@ Account). IoT에서 올라온 AE 이벤트를 검증하고, 최근 이벤트 **�
 담당한다. REST API로 계류삭·선박·볼라드·이벤트·경보를 조회/관리한다.
 
 - 구현: `application-api/` (Python Lambda) · 인프라: `infra/application-account/` (SAM)
-- 계약 기준: [인터페이스 계약](https://github.com/AWS-PBL-6/docs/blob/main/docs/aws-system-repository-and-interface-contract.md) ·
+- 계약 기준: [인터페이스 계약](https://github.com/AWS-PBL-6/docs/blob/main/docs/contracts/team-collaboration-interfaces.md) ·
   [contracts 스키마](https://github.com/AWS-PBL-6/docs/tree/main/packages/contracts)
 - 컴포넌트 내부(핸들러·서비스·로컬 실행): [`application-api/README.md`](application-api/README.md)
 
@@ -29,7 +29,7 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
 모델은 개별 이벤트가 아니라 **한 계류삭의 최근 이벤트 스트림**을 분류한다. 백엔드가
 `repo.list_events(lineId, limit=W-1)`로 직전 이벤트를 모아 윈도 벡터를 조립해
 추론 요청에 싣는다. 상세 근거는
-[진행 보고서 §6](https://github.com/AWS-PBL-6/docs/blob/main/docs/progress-report-2026-07-09.md).
+[진행 보고서 §6](https://github.com/AWS-PBL-6/docs/blob/main/docs/reports/progress-report-2026-07-09.md).
 
 ## Lambda 진입점
 
@@ -65,8 +65,10 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
 | `LINE_NOT_FOUND` · `EVENT_NOT_FOUND` · `ALERT_NOT_FOUND` · `VESSEL_NOT_FOUND` · `BOLLARD_NOT_FOUND` | 404 | 리소스 없음 |
 | `BOLLARD_FULL` | 409 | 볼라드당 라인 정원(2) 초과 |
 | `BOLLARD_IN_USE` | 409 | 라인이 남은 볼라드 삭제 시도 |
-| `BOLLARD_NOT_PROVISIONED` | 409 | 미연동(PENDING) 볼라드에 라인 연결 시도 |
-| `SENSOR_ALREADY_BOUND` | 409 | 이미 연동된 볼라드 재연동(VIRTUAL→DEVICE만 허용) |
+| `SENSOR_ALREADY_BOUND` | 409 | 이미 실센서가 연동된 계류삭 재연동(VIRTUAL→DEVICE만 허용) |
+| `SENSOR_IN_USE` | 409 | 다른 계류삭이 사용 중인 센서 배정 시도 |
+| `LINE_SENSOR_NOT_BOUND` | 409 | 센서 미연동(PENDING) 계류삭의 이벤트 수신 |
+| `SENSOR_LINE_MISMATCH` | 409 | 이벤트 `deviceId`와 계류삭 배정 센서 불일치 |
 | `LINE_MOORED` | 409 | 계선 중 라인의 볼라드 변경/해제 시도 |
 | `ROUTE_NOT_FOUND` | 404 | 매칭 라우트 없음 |
 | `INTERNAL_ERROR` | 500 | 미처리 예외 |
@@ -80,15 +82,15 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
 | `POST` | `/v1/lines` | 생성 (`lineId` 생략 시 `mooring-<날짜>-<hex>` 자동) |
 | `PUT` | `/v1/lines/{lineId}` | 부분 수정 |
 | `DELETE` | `/v1/lines/{lineId}` | 삭제 |
+| `POST` | `/v1/lines/{lineId}/sensor` | 계류삭 연결 고리에 센서 연동 (`DEVICE\|VIRTUAL`) |
 
 **LineStatus** (응답): `lineId, siteId, berthId, riskLevel(NORMAL|CAUTION|DANGER),
-riskScore(0..1), updatedAt, layout, bollardId?, vesselId?, lastEventId?,
-snapbackZone?, deviceOnline`
+riskScore(0..1), updatedAt, layout, sensorMode, sensorId?, sensorBoundAt?,
+bollardId?, vesselId?, lastEventId?, snapbackZone?, deviceOnline`
 **생성/수정 body**: `siteId, berthId`(필수) · `lineId?, riskLevel?, riskScore?,
-bollardId?, vesselId?, deviceOnline?` 등.
-규칙: 볼라드당 최대 2라인(`BOLLARD_FULL`), 미연동 볼라드 연결 금지
-(`BOLLARD_NOT_PROVISIONED`), 미계선 라인은 항상 `NORMAL`, 계선 중 볼라드 변경 금지
-(`LINE_MOORED`).
+bollardId?, vesselId?, deviceOnline?, sensorMode?, sensorId?` 등.
+규칙: 센서는 한 계류삭에만 전용 배정(`SENSOR_IN_USE`), 볼라드당 최대 2라인
+(`BOLLARD_FULL`), 미계선 라인은 항상 `NORMAL`, 계선 중 볼라드 변경 금지(`LINE_MOORED`).
 
 ## 이벤트 (Events)
 
@@ -100,10 +102,16 @@ bollardId?, vesselId?, deviceOnline?` 등.
 | `PUT` | `/v1/events/{eventId}` | 수정 |
 | `DELETE` | `/v1/events/{eventId}` | 삭제 |
 | `POST` | `/v1/events/{eventId}/ack` | 경보 확인(Acknowledge) 처리 |
+| `POST` | `/v1/events/{eventId}/workflow` | 처리 상태 변경 (`workflowStatus`, `workflowNote?`, `handledBy?`) |
 
 **EventRecord** (응답 주요): `eventId, traceId, lineId, riskLevel, riskScore,
 classProbabilities{NORMAL,CAUTION,DANGER}, modelVersion, occurredAt, createdAt,
-features, context, snapbackZone?, alertMessage?, acknowledged, acknowledgedAt?`
+features, context, snapbackZone?, alertMessage?, acknowledged, acknowledgedAt?,
+workflowStatus(NEW|ACKNOWLEDGED|IN_PROGRESS|RESOLVED|FALSE_POSITIVE),
+workflowUpdatedAt?, workflowNote?, handledBy?`
+`acknowledged=true` 는 **운영자가 경보를 확인했다**는 뜻이며, 처리 완료/오탐 종결은
+`workflowStatus` 로 별도 관리한다. 대시보드의 활성 위험 이벤트 수는
+`RESOLVED`/`FALSE_POSITIVE` 를 제외한다.
 
 ## 경보 (Alerts)
 
@@ -113,6 +121,23 @@ features, context, snapbackZone?, alertMessage?, acknowledged, acknowledgedAt?`
 | `GET` | `/v1/alerts/{alertId}` | 단건 상세 |
 | `DELETE` | `/v1/alerts/{alertId}` | 삭제 |
 | `POST` | `/v1/alerts/test` | 테스트 경보 발송 (body `{"lineId"?}`) — SNS·WS 경로 점검용 |
+
+## SMS 수신자 (SMS Recipients)
+
+`DANGER` 이벤트 발생 시 기존 SNS topic 발행은 유지하고, 활성화되고 SMS 수신 동의된
+수신자에게 직접 SMS fan-out 을 수행한다. `siteId`/`berthId` 가 비어 있으면 전체
+대상으로 간주하고, 값이 있으면 이벤트의 site/berth 와 일치할 때만 발송한다.
+
+| Method | Path | 설명 |
+|---|---|---|
+| `GET` | `/v1/sms-recipients` | SMS 수신자 목록 |
+| `GET` | `/v1/sms-recipients/{recipientId}` | 단건 |
+| `POST` | `/v1/sms-recipients` | 생성 (`name`, `phoneNumber` 필수, E.164 형식) |
+| `PUT` | `/v1/sms-recipients/{recipientId}` | 수정 |
+| `DELETE` | `/v1/sms-recipients/{recipientId}` | 삭제 |
+
+**SmsRecipientRecord**: `recipientId, name, phoneNumber, siteId?, berthId?, role?,
+enabled, smsOptIn, notes?, lastNotifiedAt?, createdAt, updatedAt`
 
 ## 선박 (Vessels) + 접안/출항 워크플로
 
@@ -131,21 +156,25 @@ DEPARTED), imo?, vesselType?, lengthOverallM?, lat?, lon?, createdAt, updatedAt`
 접안/출항 응답: `{ vessel, attachedLineIds }` / `{ vessel, releasedLineIds }`.
 접안은 원자적 — 점유 라인 충돌 시 `ALREADY_EXISTS`로 전부 롤백.
 
-## 볼라드 (Bollards) + 센서 온보딩
+## 계류삭 센서 온보딩 + 볼라드
 
 | Method | Path | 설명 |
 |---|---|---|
-| `GET` | `/v1/bollards` | 전체 볼라드(안벽 고정 센서 자산) |
+| `GET` | `/v1/bollards` | 전체 볼라드(안벽 연결 지점 자산) |
 | `GET` | `/v1/bollards/{bollardId}` | 단건 |
 | `POST` | `/v1/bollards` | 생성 (`siteId, berthId` 필수) |
 | `PUT` | `/v1/bollards/{bollardId}` | 수정 |
 | `DELETE` | `/v1/bollards/{bollardId}` | 삭제(라인 남으면 `BOLLARD_IN_USE`) |
-| `POST` | `/v1/bollards/{bollardId}/sensor` | **첫 1회 센서 연동** (body `{sensorMode: DEVICE\|VIRTUAL, sensorId?}`) |
+| `GET` | `/v1/sensors` | AWS IoT Core에 실제 등록된 피에조 압전센서 목록(배정 상태 포함) |
 
 **BollardRecord**: `bollardId, siteId, berthId, positionM, label?, twinSlot?,
-sensorMode(PENDING|DEVICE|VIRTUAL), sensorId?, sensorBoundAt?, createdAt, updatedAt`
-온보딩 규칙: PENDING→DEVICE(`sensorId` 필수)|VIRTUAL, 이후 재연동 거부
-(`SENSOR_ALREADY_BOUND`), 유일 예외는 VIRTUAL→DEVICE.
+createdAt, updatedAt`. 볼라드는 센서를 소유하지 않는다.
+
+센서 온보딩은 `POST /v1/lines/{lineId}/sensor`에서 수행한다. 규칙은
+PENDING→DEVICE(`sensorId` 필수)|VIRTUAL, 이후 재연동 거부(`SENSOR_ALREADY_BOUND`),
+유일 예외는 VIRTUAL→DEVICE다. 실센서 `sensorId`는 전체 계류삭에서 유일하다.
+관리 화면은 `GET /v1/sensors` 결과에서 센서를 선택하므로 관리자가 장비 ID를
+암기하거나 직접 입력하지 않는다.
 
 ## 대시보드
 
@@ -157,13 +186,14 @@ sensorMode(PENDING|DEVICE|VIRTUAL), sensorId?, sensorBoundAt?, createdAt, update
 
 ## 인입 계약 — IoT AE 이벤트 (ae-feature-event.v2)
 
-엣지(안벽 볼라드 접촉식 AE 센서)가 IoT로 발행하는 per-event 이벤트. 검증 후
+엣지(계류삭 연결 고리 부착 피에조 센서)가 IoT로 발행하는 per-event 이벤트. 검증 후
 윈도 조립에 사용된다. (스키마:
 [`ae-feature-event.v2.json`](https://github.com/AWS-PBL-6/docs/blob/main/packages/contracts/schemas/iot/ae-feature-event.v2.json))
 
 ```json
 { "schemaVersion": "1.0.0", "eventType": "ae.feature.detected",
   "eventId": "evt-…", "traceId": "trc-…", "occurredAt": "…Z",
+  "source": { "account": "iot", "service": "esp32-piezo", "deviceId": "piezo-mooring-103" },
   "payload": {
     "siteId": "busan", "berthId": "PNC-1", "lineId": "mooring-103",
     "features": { "amplitudeDbAe": 92.4, "freqLowKhz": 20, "freqHighKhz": 184.6,

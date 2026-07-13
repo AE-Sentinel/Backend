@@ -5,7 +5,7 @@ AE-Sentinel의 **Application(백엔드) 도메인** 서버리스 백엔드다. I
 IoT에서 올라온 AE feature event를 검증하고, ML 추론을 오케스트레이션하며, 위험
 판정 시 스냅백 위험구역 계산 · 알림 · 실시간 전파까지 담당한다.
 
-계약 기준 문서는 `docs/docs/aws-system-repository-and-interface-contract.md` 와
+계약 기준 문서는 `docs/docs/contracts/team-collaboration-interfaces.md` 와
 `docs/packages/contracts/` 이다.
 
 ## 실시간 파이프라인
@@ -51,7 +51,7 @@ tests/
 
 ## REST API (`/v1`)
 
-전체 엔드포인트(lines · events · alerts · vessels+접안/출항 · bollards+센서 온보딩 ·
+전체 엔드포인트(lines+센서 온보딩 · events · alerts · vessels+접안/출항 · bollards ·
 dashboard)와 요청/응답 스키마·에러 코드는 **[레포 루트 README](../README.md)** 의
 REST API 레퍼런스를 참조한다. 스웨거 UI는 배포 후 `GET /docs`.
 응답은 계약의 표준 envelope를 따른다: `{ requestId, timestamp, data, error }`.
@@ -71,7 +71,7 @@ python3 scripts/local_demo.py
 
 ```bash
 cd backend/application-api
-LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/port-latest/model_artifact.json \
+LOCAL_ML_MODEL_PATH=../../ml/training-pipeline/artifacts/line-eye-latest/model_artifact.json \
 python3 scripts/local_demo.py
 ```
 
@@ -79,7 +79,7 @@ python3 scripts/local_demo.py
 
 ```bash
 PYTHONPATH=<repo>/.vendor_ml \
-python3 scripts/replay_session.py --src ~/Downloads/port_bollard_ae_dataset.csv
+python3 scripts/replay_session.py --src /tmp/port_mooring_eye_ae_dataset.csv
 ```
 
 > 레거시 proxy 아티팩트(`artifacts/latest/`, hybrid)는 `LOCAL_ML_MODEL_VARIANT`

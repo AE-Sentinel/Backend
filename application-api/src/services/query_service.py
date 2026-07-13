@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from typing import Optional
 
-from clients import sns_client
+from clients import iot_client, sns_client
 from common.errors import (
     AppError,
     ALERT_NOT_FOUND,
     BOLLARD_NOT_FOUND,
     LINE_NOT_FOUND,
+    SMS_RECIPIENT_NOT_FOUND,
     VESSEL_NOT_FOUND,
 )
 from common.ids import new_alert_id, utcnow_iso
@@ -71,6 +72,21 @@ def get_alert(repo, alert_id: str) -> dict:
     return alert.to_dict()
 
 
+def list_sms_recipients(repo) -> list[dict]:
+    return [r.to_dict() for r in repo.list_sms_recipients()]
+
+
+def get_sms_recipient(repo, recipient_id: str) -> dict:
+    recipient = repo.get_sms_recipient(recipient_id)
+    if recipient is None:
+        raise AppError(
+            SMS_RECIPIENT_NOT_FOUND,
+            f"recipientId {recipient_id} was not found",
+            404,
+        )
+    return recipient.to_dict()
+
+
 def list_vessels(repo) -> list[dict]:
     return [v.to_dict() for v in repo.list_vessels()]
 
@@ -91,6 +107,37 @@ def get_bollard(repo, bollard_id: str) -> dict:
     if bollard is None:
         raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
     return bollard.to_dict()
+
+
+def list_sensors(repo) -> list[dict]:
+    """List assignable piezo sensors from AWS IoT Core.
+
+    Mooring-line records are joined only to annotate current ownership. They
+    are deliberately not used as the inventory source because legacy/manual
+    ids must never appear as available hardware in the administrator picker.
+    """
+    owners = {
+        line.sensorId.strip().lower(): line
+        for line in repo.list_lines()
+        if line.sensorMode == records.SENSOR_DEVICE and line.sensorId
+    }
+    bollards = {b.bollardId: b for b in repo.list_bollards()}
+    result = []
+    for sensor in iot_client.list_piezo_sensors():
+        owner = owners.get(sensor["sensorId"].strip().lower())
+        bollard = bollards.get(owner.bollardId) if owner and owner.bollardId else None
+        result.append(
+            {
+                **sensor,
+                "assignedLineId": owner.lineId if owner else None,
+                "assignedBollardId": owner.bollardId if owner else None,
+                "assignedBollardLabel": ((bollard.label or bollard.bollardId) if bollard else None),
+                "assignedVesselId": owner.vesselId if owner else None,
+                "assignedBerthId": owner.berthId if owner else None,
+                "available": owner is None,
+            }
+        )
+    return result
 
 
 def send_test_alert(repo, line_id: Optional[str] = None) -> dict:

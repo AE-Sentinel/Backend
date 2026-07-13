@@ -8,10 +8,27 @@ from __future__ import annotations
 
 from typing import Any
 
-from common.errors import AppError, DUPLICATE_EVENT, VALIDATION_ERROR
+from common.errors import (
+    AppError,
+    DUPLICATE_EVENT,
+    LINE_NOT_FOUND,
+    LINE_SENSOR_NOT_BOUND,
+    SENSOR_LINE_MISMATCH,
+    VALIDATION_ERROR,
+)
+from models import records
 from models.contracts import SCHEMA_VERSION, ValidatedFeatureEvent
 
-REQUIRED_ENVELOPE = ("schemaVersion", "eventType", "eventId", "traceId", "occurredAt", "payload")
+REQUIRED_ENVELOPE = (
+    "schemaVersion",
+    "eventType",
+    "eventId",
+    "traceId",
+    "source",
+    "occurredAt",
+    "sentAt",
+    "payload",
+)
 REQUIRED_PAYLOAD = ("siteId", "berthId", "lineId", "features", "context")
 # ae-feature-event.v2 — port-domain contact AE per-event schema.
 REQUIRED_FEATURES = (
@@ -72,6 +89,37 @@ def validate_feature_event(raw: Any, repo) -> ValidatedFeatureEvent:
     if not isinstance(payload, dict):
         raise AppError(VALIDATION_ERROR, "payload must be an object")
     _require(payload, REQUIRED_PAYLOAD, "payload")
+
+    # A physical sensor is owned by exactly one mooring line.  Reject unknown,
+    # unprovisioned or spoofed lineId/deviceId combinations before inference so
+    # one rope's vibration can never update another rope's risk state.
+    line = repo.get_line(payload["lineId"])
+    if line is None:
+        raise AppError(
+            LINE_NOT_FOUND,
+            f"lineId {payload['lineId']} is not registered; create the mooring "
+            f"line and bind its piezo sensor before publishing readings",
+            404,
+        )
+    source = raw["source"]
+    if not isinstance(source, dict):
+        raise AppError(VALIDATION_ERROR, "source must be an object")
+    _require(source, ("account", "service", "deviceId"), "source")
+    device_id = (source.get("deviceId") or "").strip()
+    if line.sensorMode == records.SENSOR_PENDING:
+        raise AppError(
+            LINE_SENSOR_NOT_BOUND,
+            f"line {line.lineId} has no piezo sensor bound",
+            409,
+        )
+    if line.sensorMode == records.SENSOR_DEVICE:
+        if not device_id or device_id.lower() != (line.sensorId or "").strip().lower():
+            raise AppError(
+                SENSOR_LINE_MISMATCH,
+                f"deviceId {device_id or '(missing)'} is not bound to line "
+                f"{line.lineId}; expected {line.sensorId}",
+                409,
+            )
 
     features = payload["features"]
     context = payload["context"]

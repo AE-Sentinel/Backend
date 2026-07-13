@@ -105,7 +105,12 @@ def to_feature_event(reading: dict) -> dict:
         "source": {
             "account": "iot",
             "service": "piezo-adapter",
-            "deviceId": src.get("deviceId") or payload.get("deviceId") or "piezo",
+            "deviceId": (
+                src.get("deviceId")
+                or reading.get("topicSensorId")
+                or payload.get("deviceId")
+                or "piezo"
+            ),
         },
         "payload": {
             "siteId": payload["siteId"],

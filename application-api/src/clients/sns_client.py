@@ -28,3 +28,20 @@ def publish(subject: str, message: str) -> str:
     message_id = new_id("mock-sns")
     log.info("[MOCK SNS] subject=%s message=%s -> %s", subject, message, message_id)
     return message_id
+
+
+def publish_sms(phone_number: str, message: str) -> str:
+    """Publish one SMS directly to a phone number. Returns a messageId."""
+    if config.use_sns():
+        import boto3
+
+        sns = boto3.client("sns", region_name=config.AWS_REGION)
+        resp = sns.publish(
+            PhoneNumber=phone_number,
+            Message=message,
+        )
+        return resp["MessageId"]
+
+    message_id = new_id("mock-sms")
+    log.info("[MOCK SMS] phone=%s message=%s -> %s", phone_number, message, message_id)
+    return message_id

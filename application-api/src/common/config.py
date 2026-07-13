@@ -51,6 +51,10 @@ ALERTS_TABLE = _get("ALERTS_TABLE")
 CONNECTIONS_TABLE = _get("CONNECTIONS_TABLE")
 VESSELS_TABLE = _get("VESSELS_TABLE")
 BOLLARDS_TABLE = _get("BOLLARDS_TABLE")
+SMS_RECIPIENTS_TABLE = _get("SMS_RECIPIENTS_TABLE")
+
+# --- IoT device registry (administrator sensor picker) ----------------------
+IOT_SENSOR_DISCOVERY_ENABLED = _get("IOT_SENSOR_DISCOVERY_ENABLED", "false").lower()
 
 # --- ML inference (same team account; AssumeRole only if endpoint is elsewhere)
 SAGEMAKER_ENDPOINT = _get("SAGEMAKER_ENDPOINT")
@@ -90,3 +94,7 @@ def use_bedrock() -> bool:
 
 def use_websocket() -> bool:
     return bool(WEBSOCKET_ENDPOINT and CONNECTIONS_TABLE)
+
+
+def iot_sensor_discovery_enabled() -> bool:
+    return IOT_SENSOR_DISCOVERY_ENABLED in ("1", "true", "yes", "on")

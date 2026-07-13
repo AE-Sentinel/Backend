@@ -1,6 +1,6 @@
 """ID and timestamp helpers.
 
-Interface principles (see docs/aws-system-repository-and-interface-contract.md):
+Interface principles (see docs/contracts/aws-system-repository-and-interface-contract.md):
 - Time is a UTC ISO 8601 string with milliseconds, e.g. 2026-07-07T07:00:00.000Z
 - eventId is the idempotency/dedup key, traceId is the storage trace key.
 """

@@ -14,6 +14,19 @@ CAUTION = "CAUTION"
 DANGER = "DANGER"
 RISK_LEVELS = (NORMAL, CAUTION, DANGER)
 
+WORKFLOW_NEW = "NEW"
+WORKFLOW_ACKNOWLEDGED = "ACKNOWLEDGED"
+WORKFLOW_IN_PROGRESS = "IN_PROGRESS"
+WORKFLOW_RESOLVED = "RESOLVED"
+WORKFLOW_FALSE_POSITIVE = "FALSE_POSITIVE"
+WORKFLOW_STATUSES = (
+    WORKFLOW_NEW,
+    WORKFLOW_ACKNOWLEDGED,
+    WORKFLOW_IN_PROGRESS,
+    WORKFLOW_RESOLVED,
+    WORKFLOW_FALSE_POSITIVE,
+)
+
 
 def _clean(d: dict) -> dict:
     """Drop keys whose value is None so payloads stay compact."""
@@ -51,10 +64,10 @@ class LineLayout:
     headingDeg: float
 
 
-# Sensor provisioning modes: a freshly added bollard is PENDING until the
-# operator either pairs a physical AE sensor (DEVICE) or opts into simulated
-# readings (VIRTUAL). One-time onboarding; only VIRTUAL→DEVICE may follow
-# (installing real hardware later).
+# Sensor provisioning modes: a freshly added mooring line is PENDING until the
+# operator clamps a physical piezo sensor to that line's eye/splice (DEVICE) or
+# explicitly opts into simulated readings (VIRTUAL). One-time onboarding; only
+# VIRTUAL→DEVICE may follow when real hardware is installed later.
 SENSOR_PENDING = "PENDING"
 SENSOR_DEVICE = "DEVICE"
 SENSOR_VIRTUAL = "VIRTUAL"
@@ -63,15 +76,11 @@ SENSOR_MODES = (SENSOR_PENDING, SENSOR_DEVICE, SENSOR_VIRTUAL)
 
 @dataclass
 class BollardRecord:
-    """A fixed quay-side bollard carrying an AE sensor (shore asset).
+    """A fixed quay-side bollard used as a mooring geometry/attachment asset.
 
-    Sensors are installed once on shore bollards owned by the port operator —
-    never on visiting vessels (see docs/sensor-placement-decision.md).
+    Piezo sensors belong to individual ``LineStatus`` records, not bollards.
     ``positionM`` is the bollard's position along the quay in metres from the
     berth's west end, which the digital twin uses for placement.
-
-    ``sensorMode`` is the one-time onboarding state (PENDING → DEVICE|VIRTUAL);
-    mooring lines may only attach to a provisioned (non-PENDING) bollard.
     """
 
     bollardId: str
@@ -82,13 +91,6 @@ class BollardRecord:
     updatedAt: str
     label: Optional[str] = None
     twinSlot: Optional[int] = None  # bound digital-twin post number (1-based)
-    sensorMode: str = SENSOR_PENDING
-    sensorId: Optional[str] = None  # physical AE sensor id (DEVICE mode)
-    sensorBoundAt: Optional[str] = None
-
-    @property
-    def provisioned(self) -> bool:
-        return self.sensorMode != SENSOR_PENDING
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))
@@ -96,11 +98,12 @@ class BollardRecord:
 
 @dataclass
 class LineStatus:
-    """Latest state of one mooring line as seen by its shore-bollard sensor.
+    """Latest state of one individually instrumented mooring line.
 
-    ``bollardId`` is the sensor's permanent home (fixed shore asset).
-    ``vesselId`` is a berthing-session association only: it is set when a
-    vessel berths and the line is made fast, and cleared again on departure.
+    A physical piezo sensor is clamped to this line's eye/splice near its ship
+    connection point, so ``sensorId`` is permanently owned by ``lineId``.
+    ``bollardId`` only describes the current quay attachment geometry and
+    ``vesselId`` is the active berthing-session association.
     """
 
     lineId: str
@@ -112,9 +115,16 @@ class LineStatus:
     layout: LineLayout
     lastEventId: Optional[str] = None
     snapbackZone: Optional[SnapbackZone] = None
-    deviceOnline: bool = True
-    bollardId: Optional[str] = None  # permanent home bollard of this sensor
+    deviceOnline: bool = False
+    sensorMode: str = SENSOR_PENDING
+    sensorId: Optional[str] = None  # AWS IoT Thing id attached to this line
+    sensorBoundAt: Optional[str] = None
+    bollardId: Optional[str] = None  # current quay attachment point
     vesselId: Optional[str] = None  # transient: vessel moored on this line right now
+
+    @property
+    def provisioned(self) -> bool:
+        return self.sensorMode != SENSOR_PENDING
 
     def to_dict(self) -> dict:
         return _clean(
@@ -129,6 +139,9 @@ class LineStatus:
                 "lastEventId": self.lastEventId,
                 "snapbackZone": self.snapbackZone.to_dict() if self.snapbackZone else None,
                 "deviceOnline": self.deviceOnline,
+                "sensorMode": self.sensorMode,
+                "sensorId": self.sensorId,
+                "sensorBoundAt": self.sensorBoundAt,
                 "bollardId": self.bollardId,
                 "vesselId": self.vesselId,
             }
@@ -154,6 +167,10 @@ class EventRecord:
     alertMessage: Optional[str] = None
     acknowledged: bool = False
     acknowledgedAt: Optional[str] = None
+    workflowStatus: str = WORKFLOW_NEW
+    workflowUpdatedAt: Optional[str] = None
+    workflowNote: Optional[str] = None
+    handledBy: Optional[str] = None
 
     def to_dict(self) -> dict:
         return _clean(
@@ -175,6 +192,10 @@ class EventRecord:
                 "alertMessage": self.alertMessage,
                 "acknowledged": self.acknowledged,
                 "acknowledgedAt": self.acknowledgedAt,
+                "workflowStatus": self.workflowStatus,
+                "workflowUpdatedAt": self.workflowUpdatedAt,
+                "workflowNote": self.workflowNote,
+                "handledBy": self.handledBy,
             }
         )
 
@@ -190,6 +211,26 @@ class AlertRecord:
     sentAt: str
     traceId: str
     messageId: Optional[str] = None
+    smsRecipientCount: int = 0
+
+    def to_dict(self) -> dict:
+        return _clean(asdict(self))
+
+
+@dataclass
+class SmsRecipientRecord:
+    recipientId: str
+    name: str
+    phoneNumber: str
+    createdAt: str
+    updatedAt: str
+    siteId: Optional[str] = None
+    berthId: Optional[str] = None
+    role: Optional[str] = None
+    enabled: bool = True
+    smsOptIn: bool = True
+    notes: Optional[str] = None
+    lastNotifiedAt: Optional[str] = None
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))

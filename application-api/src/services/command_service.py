@@ -14,11 +14,12 @@ from common.errors import (
     BOLLARD_FULL,
     BOLLARD_IN_USE,
     BOLLARD_NOT_FOUND,
-    BOLLARD_NOT_PROVISIONED,
     EVENT_NOT_FOUND,
     LINE_MOORED,
     LINE_NOT_FOUND,
     SENSOR_ALREADY_BOUND,
+    SENSOR_IN_USE,
+    SMS_RECIPIENT_NOT_FOUND,
     VALIDATION_ERROR,
     VESSEL_NOT_FOUND,
 )
@@ -30,6 +31,7 @@ from models.records import (
     LineLayout,
     LineStatus,
     Point,
+    SmsRecipientRecord,
     SnapbackZone,
     VesselRecord,
 )
@@ -70,6 +72,19 @@ def _validate_risk(level: str) -> None:
         raise AppError(VALIDATION_ERROR, f"invalid riskLevel {level!r} (NORMAL|CAUTION|DANGER)")
 
 
+def _validate_workflow_status(status: str) -> None:
+    if status not in records.WORKFLOW_STATUSES:
+        allowed = "|".join(records.WORKFLOW_STATUSES)
+        raise AppError(VALIDATION_ERROR, f"invalid workflowStatus {status!r} ({allowed})")
+
+
+def _phone_number(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value.startswith("+") or not value[1:].isdigit() or len(value) < 8:
+        raise AppError(VALIDATION_ERROR, "phoneNumber must be E.164 format, e.g. +821012345678")
+    return value
+
+
 def _parse_zone(d) -> Optional[SnapbackZone]:
     if not d:
         return None
@@ -94,25 +109,12 @@ def _layout(d, base: Optional[LineLayout] = None) -> LineLayout:
 
 # --- lines -------------------------------------------------------------------
 def _assign_bollard(repo, bollard_id: Optional[str], line_id: Optional[str] = None) -> Optional[str]:
-    """Validate a line's home bollard.
-
-    The bollard must exist, must have finished its one-time sensor onboarding
-    (DEVICE or VIRTUAL — never PENDING) and, per the port-safety limit, may
-    hold at most ``MAX_LINES_PER_BOLLARD`` mooring lines (``line_id`` is
-    excluded so re-saving an existing line does not count itself).
-    """
+    """Validate a line's quay attachment point and two-line safety limit."""
     if not bollard_id:
         return None
     bollard = repo.get_bollard(bollard_id)
     if bollard is None:
         raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
-    if not bollard.provisioned:
-        raise AppError(
-            BOLLARD_NOT_PROVISIONED,
-            f"bollard {bollard_id} has no sensor bound yet; complete the one-time "
-            f"sensor provisioning (DEVICE or VIRTUAL) before attaching lines",
-            409,
-        )
     others = [
         l for l in repo.list_lines() if l.bollardId == bollard_id and l.lineId != line_id
     ]
@@ -140,17 +142,25 @@ def create_line(repo, body: dict) -> dict:
     # An unmoored line (no vessel made fast) is never at risk.
     if vessel_id is None:
         risk, risk_score = records.NORMAL, 0.0
+    mode, sensor_id = _sensor_binding(body)
+    _assert_sensor_id_available(repo, sensor_id)
+    now = utcnow_iso()
     line = LineStatus(
         lineId=line_id,
         siteId=body["siteId"],
         berthId=body["berthId"],
         riskLevel=risk,
         riskScore=risk_score,
-        updatedAt=utcnow_iso(),
+        updatedAt=now,
         layout=_layout(body.get("layout")),
         lastEventId=body.get("lastEventId"),
         snapbackZone=_parse_zone(body.get("snapbackZone")),
-        deviceOnline=bool(body.get("deviceOnline", True)),
+        # Binding proves ownership, not connectivity. The first accepted IoT
+        # event flips deviceOnline to true in inference_service.
+        deviceOnline=(bool(body.get("deviceOnline", False)) if mode != records.SENSOR_PENDING else False),
+        sensorMode=mode,
+        sensorId=sensor_id,
+        sensorBoundAt=now if mode != records.SENSOR_PENDING else None,
         bollardId=_assign_bollard(repo, body.get("bollardId"), line_id),
         vesselId=vessel_id,
     )
@@ -196,6 +206,8 @@ def update_line(repo, line_id: str, body: dict) -> dict:
     if line.vesselId is None:
         line.riskLevel = records.NORMAL
         line.riskScore = 0.0
+    if line.sensorMode == records.SENSOR_PENDING:
+        line.deviceOnline = False
     line.updatedAt = utcnow_iso()
     repo.upsert_line_status(line)
     return line.to_dict()
@@ -205,6 +217,46 @@ def delete_line(repo, line_id: str) -> dict:
     if not repo.delete_line(line_id):
         raise AppError(LINE_NOT_FOUND, f"lineId {line_id} was not found", 404)
     return {"deleted": True, "lineId": line_id}
+
+
+def provision_line_sensor(repo, line_id: str, body: dict) -> dict:
+    """Bind one physical piezo sensor to one mooring line.
+
+    PENDING → DEVICE(sensorId required) or VIRTUAL.  The only later transition
+    is VIRTUAL → DEVICE; DEVICE ownership is final so events always retain an
+    unambiguous sensor-to-line identity.
+    """
+    line = repo.get_line(line_id)
+    if line is None:
+        raise AppError(LINE_NOT_FOUND, f"lineId {line_id} was not found", 404)
+    body = body or {}
+    if not body.get("sensorMode"):
+        raise AppError(VALIDATION_ERROR, "sensorMode is required (DEVICE|VIRTUAL)")
+    mode, sensor_id = _sensor_binding(body)
+    if mode == records.SENSOR_PENDING:
+        raise AppError(VALIDATION_ERROR, "sensorMode must be DEVICE or VIRTUAL")
+    if line.sensorMode == records.SENSOR_DEVICE:
+        raise AppError(
+            SENSOR_ALREADY_BOUND,
+            f"line {line_id} is already bound to sensor {line.sensorId}; "
+            f"sensor provisioning is one-time",
+            409,
+        )
+    if line.sensorMode == records.SENSOR_VIRTUAL and mode == records.SENSOR_VIRTUAL:
+        raise AppError(
+            SENSOR_ALREADY_BOUND,
+            f"line {line_id} already runs in VIRTUAL mode; only a "
+            f"VIRTUAL→DEVICE upgrade is allowed",
+            409,
+        )
+    _assert_sensor_id_available(repo, sensor_id, skip_line_id=line_id)
+    line.sensorMode = mode
+    line.sensorId = sensor_id
+    line.sensorBoundAt = utcnow_iso()
+    line.deviceOnline = False
+    line.updatedAt = line.sensorBoundAt
+    repo.upsert_line_status(line)
+    return line.to_dict()
 
 
 # --- events ------------------------------------------------------------------
@@ -233,7 +285,20 @@ def create_event(repo, body: dict) -> dict:
         snapbackZone=_parse_zone(body.get("snapbackZone")),
         alertMessage=body.get("alertMessage"),
         acknowledged=bool(body.get("acknowledged", False)),
+        workflowStatus=body.get("workflowStatus") or records.WORKFLOW_NEW,
+        workflowUpdatedAt=now if body.get("workflowStatus") else None,
+        workflowNote=body.get("workflowNote") or None,
+        handledBy=body.get("handledBy") or None,
     )
+    _validate_workflow_status(event.workflowStatus)
+    if event.workflowStatus != records.WORKFLOW_NEW:
+        event.acknowledged = True
+        event.acknowledgedAt = now
+        event.workflowUpdatedAt = event.workflowUpdatedAt or now
+    if event.acknowledged and event.workflowStatus == records.WORKFLOW_NEW:
+        event.workflowStatus = records.WORKFLOW_ACKNOWLEDGED
+        event.workflowUpdatedAt = now
+        event.acknowledgedAt = now
     repo.put_event(event)
     return event.to_dict()
 
@@ -262,8 +327,48 @@ def update_event(repo, event_id: str, body: dict) -> dict:
     if "acknowledged" in body:
         event.acknowledged = bool(body["acknowledged"])
         event.acknowledgedAt = utcnow_iso() if event.acknowledged else None
+        if event.acknowledged:
+            event.workflowStatus = records.WORKFLOW_ACKNOWLEDGED
+            event.workflowUpdatedAt = event.acknowledgedAt
+        elif event.workflowStatus == records.WORKFLOW_ACKNOWLEDGED:
+            event.workflowStatus = records.WORKFLOW_NEW
+            event.workflowUpdatedAt = utcnow_iso()
+    if "workflowStatus" in body:
+        status = body["workflowStatus"]
+        _validate_workflow_status(status)
+        now = utcnow_iso()
+        event.workflowStatus = status
+        event.workflowUpdatedAt = now
+        if status != records.WORKFLOW_NEW:
+            event.acknowledged = True
+            event.acknowledgedAt = event.acknowledgedAt or now
+        if status == records.WORKFLOW_NEW:
+            event.acknowledged = False
+            event.acknowledgedAt = None
+        if "workflowNote" not in body and status in (records.WORKFLOW_RESOLVED, records.WORKFLOW_FALSE_POSITIVE):
+            event.workflowNote = event.workflowNote or ""
+    if "workflowNote" in body:
+        event.workflowNote = body["workflowNote"] or None
+        event.workflowUpdatedAt = utcnow_iso()
+    if "handledBy" in body:
+        event.handledBy = body["handledBy"] or None
+        event.workflowUpdatedAt = utcnow_iso()
     repo.put_event(event)
     return event.to_dict()
+
+
+def update_event_workflow(repo, event_id: str, body: dict) -> dict:
+    body = body or {}
+    _require(body, ["workflowStatus"])
+    return update_event(
+        repo,
+        event_id,
+        {
+            "workflowStatus": body["workflowStatus"],
+            "workflowNote": body.get("workflowNote"),
+            "handledBy": body.get("handledBy"),
+        },
+    )
 
 
 def delete_event(repo, event_id: str) -> dict:
@@ -277,6 +382,64 @@ def delete_alert(repo, alert_id: str) -> dict:
     if not repo.delete_alert(alert_id):
         raise AppError(ALERT_NOT_FOUND, f"alertId {alert_id} was not found", 404)
     return {"deleted": True, "alertId": alert_id}
+
+
+# --- SMS recipients ----------------------------------------------------------
+def create_sms_recipient(repo, body: dict) -> dict:
+    _require(body, ["name", "phoneNumber"])
+    recipient_id = body.get("recipientId") or new_id("sms-recipient")
+    if repo.get_sms_recipient(recipient_id) is not None:
+        raise AppError(ALREADY_EXISTS, f"recipientId {recipient_id} already exists", 409)
+    now = utcnow_iso()
+    recipient = SmsRecipientRecord(
+        recipientId=recipient_id,
+        name=body["name"].strip(),
+        phoneNumber=_phone_number(body["phoneNumber"]),
+        siteId=(body.get("siteId") or "").strip() or None,
+        berthId=(body.get("berthId") or "").strip() or None,
+        role=(body.get("role") or "").strip() or None,
+        enabled=bool(body.get("enabled", True)),
+        smsOptIn=bool(body.get("smsOptIn", True)),
+        notes=(body.get("notes") or "").strip() or None,
+        createdAt=now,
+        updatedAt=now,
+    )
+    repo.put_sms_recipient(recipient)
+    return recipient.to_dict()
+
+
+def update_sms_recipient(repo, recipient_id: str, body: dict) -> dict:
+    recipient = repo.get_sms_recipient(recipient_id)
+    if recipient is None:
+        raise AppError(
+            SMS_RECIPIENT_NOT_FOUND,
+            f"recipientId {recipient_id} was not found",
+            404,
+        )
+    for key in ("name", "siteId", "berthId", "role", "notes"):
+        if key in body:
+            setattr(recipient, key, (body[key] or "").strip() or None)
+    if "name" in body and not recipient.name:
+        raise AppError(VALIDATION_ERROR, "name is required")
+    if "phoneNumber" in body:
+        recipient.phoneNumber = _phone_number(body["phoneNumber"])
+    if "enabled" in body:
+        recipient.enabled = bool(body["enabled"])
+    if "smsOptIn" in body:
+        recipient.smsOptIn = bool(body["smsOptIn"])
+    recipient.updatedAt = utcnow_iso()
+    repo.put_sms_recipient(recipient)
+    return recipient.to_dict()
+
+
+def delete_sms_recipient(repo, recipient_id: str) -> dict:
+    if not repo.delete_sms_recipient(recipient_id):
+        raise AppError(
+            SMS_RECIPIENT_NOT_FOUND,
+            f"recipientId {recipient_id} was not found",
+            404,
+        )
+    return {"deleted": True, "recipientId": recipient_id}
 
 
 # --- vessels -----------------------------------------------------------------
@@ -325,7 +488,7 @@ def delete_vessel(repo, vessel_id: str) -> dict:
     return {"deleted": True, "vesselId": vessel_id}
 
 
-# --- bollards (fixed shore assets) --------------------------------------------
+# --- sensor helpers (sensors are owned by individual mooring lines) -----------
 def _sensor_binding(body: dict) -> tuple[str, Optional[str]]:
     """Validate a (sensorMode, sensorId) pair from a request body."""
     mode = body.get("sensorMode") or records.SENSOR_PENDING
@@ -341,16 +504,40 @@ def _sensor_binding(body: dict) -> tuple[str, Optional[str]]:
     return mode, sensor_id
 
 
+def _assert_sensor_id_available(
+    repo,
+    sensor_id: Optional[str],
+    *,
+    skip_line_id: Optional[str] = None,
+) -> None:
+    """Reject a DEVICE sensor id that is already bound to another line."""
+    if not sensor_id:
+        return
+    wanted = sensor_id.strip().lower()
+    if not wanted:
+        return
+    for other in repo.list_lines():
+        if other.lineId == skip_line_id:
+            continue
+        if other.sensorMode != records.SENSOR_DEVICE or not other.sensorId:
+            continue
+        if other.sensorId.strip().lower() != wanted:
+            continue
+        raise AppError(
+            SENSOR_IN_USE,
+            f"sensorId {sensor_id} is already bound to mooring line "
+            f"{other.lineId} ({other.berthId})",
+            409,
+        )
+
+
+# --- bollards (fixed shore attachment assets; no sensor ownership) -----------
 def create_bollard(repo, body: dict) -> dict:
     _require(body, ["siteId", "berthId"])
     bollard_id = body.get("bollardId") or new_id("bollard")
     if repo.get_bollard(bollard_id) is not None:
         raise AppError(ALREADY_EXISTS, f"bollardId {bollard_id} already exists", 409)
     now = utcnow_iso()
-    # The one-time sensor onboarding may happen right at creation (실센서 연동
-    # 또는 가상 모드 선택); otherwise the bollard stays PENDING until
-    # POST /v1/bollards/{id}/sensor completes it.
-    mode, sensor_id = _sensor_binding(body)
     bollard = BollardRecord(
         bollardId=bollard_id,
         siteId=body["siteId"],
@@ -360,48 +547,7 @@ def create_bollard(repo, body: dict) -> dict:
         updatedAt=now,
         label=body.get("label") or None,
         twinSlot=_optint(body.get("twinSlot")),
-        sensorMode=mode,
-        sensorId=sensor_id,
-        sensorBoundAt=now if mode != records.SENSOR_PENDING else None,
     )
-    repo.put_bollard(bollard)
-    return bollard.to_dict()
-
-
-def provision_bollard_sensor(repo, bollard_id: str, body: dict) -> dict:
-    """One-time sensor onboarding for a bollard (첫 1회 센서 연동).
-
-    PENDING → DEVICE(sensorId 필수) 또는 VIRTUAL. The only later transition is
-    VIRTUAL → DEVICE (실물 센서를 나중에 설치하는 경우); a DEVICE binding is
-    final and re-provisioning is refused with ``SENSOR_ALREADY_BOUND``.
-    """
-    bollard = repo.get_bollard(bollard_id)
-    if bollard is None:
-        raise AppError(BOLLARD_NOT_FOUND, f"bollardId {bollard_id} was not found", 404)
-    body = body or {}
-    if not body.get("sensorMode"):
-        raise AppError(VALIDATION_ERROR, "sensorMode is required (DEVICE|VIRTUAL)")
-    mode, sensor_id = _sensor_binding(body)
-    if mode == records.SENSOR_PENDING:
-        raise AppError(VALIDATION_ERROR, "sensorMode must be DEVICE or VIRTUAL")
-    if bollard.sensorMode == records.SENSOR_DEVICE:
-        raise AppError(
-            SENSOR_ALREADY_BOUND,
-            f"bollard {bollard_id} is already bound to sensor {bollard.sensorId}; "
-            f"sensor provisioning is one-time",
-            409,
-        )
-    if bollard.sensorMode == records.SENSOR_VIRTUAL and mode == records.SENSOR_VIRTUAL:
-        raise AppError(
-            SENSOR_ALREADY_BOUND,
-            f"bollard {bollard_id} already runs in VIRTUAL mode; "
-            f"only a VIRTUAL→DEVICE upgrade is allowed",
-            409,
-        )
-    bollard.sensorMode = mode
-    bollard.sensorId = sensor_id
-    bollard.sensorBoundAt = utcnow_iso()
-    bollard.updatedAt = bollard.sensorBoundAt
     repo.put_bollard(bollard)
     return bollard.to_dict()
 
@@ -423,7 +569,7 @@ def update_bollard(repo, bollard_id: str, body: dict) -> dict:
 
 
 def delete_bollard(repo, bollard_id: str) -> dict:
-    # A bollard is a sensor's permanent home: deleting one that still carries
+    # A bollard is a fixed attachment location. Deleting one that still carries
     # lines would leave dangling bollardId references, so refuse until the
     # operator remaps or deletes those lines.
     holders = [l.lineId for l in repo.list_lines() if l.bollardId == bollard_id]
@@ -440,8 +586,8 @@ def delete_bollard(repo, bollard_id: str) -> dict:
 
 
 # --- berthing workflow ---------------------------------------------------------
-# Sensors stay on shore bollards; a vessel is only *associated* with lines for
-# the duration of its berthing. These two commands are the whole operator
+# Sensors stay on their individual mooring lines; a vessel is only *associated*
+# with lines for the duration of its berthing. These two commands are the whole operator
 # workflow: berth = one click to attach, depart = one click to release.
 def berth_vessel(repo, vessel_id: str, body: dict) -> dict:
     """Attach a vessel to its mooring lines for this berthing session.
