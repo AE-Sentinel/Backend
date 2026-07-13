@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: AE-Sentinel Application REST API
-  version: "1.1.0"
+  version: "1.2.0"
   description: |
     AE-Sentinel 관제 백엔드의 REST API (`/v1`).
 
@@ -10,10 +10,9 @@ info:
     - enum(위험도)은 대문자: `NORMAL` / `CAUTION` / `DANGER`.
     - 시간은 UTC ISO 8601 (ms) 문자열.
 
-    **볼라드(Bollard) 중심 모델**: AE 센서는 **안벽(지면) 볼라드에 고정 설치**된다. 각
-    계류삭(Line)은 센서의 영구 귀속처인 `bollardId`(불변)를 가지며, 선박은 접안 세션
-    동안만 `vesselId`로 시간제 연결된다(접안 시 부여, 출항 시 해제). 접안/출항은
-    `POST /v1/vessels/{vesselId}/berthing` · `.../departure` 한 번으로 처리한다.
+    **계류삭(Line) 중심 센서 모델**: 피에조 센서는 볼라드가 아니라 **각 계류삭의 선박 측
+    연결 고리(아이·스플라이스 인근)**에 한 대씩 부착한다. `sensorId`는 `lineId`에 전용
+    귀속되고, `bollardId`는 안벽 연결 위치, `vesselId`는 접안 세션 연결을 나타낸다.
 
     - **항만 안전 한도**: 하나의 볼라드에는 최대 **2개**의 계류삭만 묶을 수 있다. 초과 시
       라인 생성/수정은 `BOLLARD_FULL`(409)로 거부된다.
@@ -52,7 +51,9 @@ tags:
   - name: Vessels
     description: 선박 - 생성/조회/수정/삭제 + 접안(berthing)/출항(departure) 워크플로
   - name: Bollards
-    description: 안벽 고정 볼라드(센서 자산) - 생성/조회/수정/삭제
+    description: 안벽 계류 연결 지점 - 생성/조회/수정/삭제
+  - name: Sensors
+    description: AWS IoT Core에 등록된 피에조 압전센서 인벤토리
 
 paths:
   /v1/lines:
@@ -148,6 +149,38 @@ paths:
               schema: { $ref: "#/components/schemas/DeleteResponse" }
         "404":
           description: 라인 없음 (`LINE_NOT_FOUND`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /v1/lines/{lineId}/sensor:
+    post:
+      tags: [Lines, Sensors]
+      summary: 계류삭 연결 고리에 피에조 센서 연동
+      description: |
+        AWS IoT Core에 등록된 센서를 한 계류삭에 전용 배정한다. PENDING→DEVICE|VIRTUAL,
+        VIRTUAL→DEVICE만 허용하며 DEVICE 재연동은 거부한다. 같은 sensorId를 둘 이상의
+        계류삭에 배정할 수 없다.
+      operationId: provisionLineSensor
+      parameters: [{ $ref: "#/components/parameters/LineId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LineSensorBinding" }
+      responses:
+        "201":
+          description: 센서 연동이 완료된 계류삭
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LineResponse" }
+        "404":
+          description: 계류삭 없음 (`LINE_NOT_FOUND`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "409":
+          description: 이미 연동 또는 다른 계류삭이 사용 중 (`SENSOR_ALREADY_BOUND` / `SENSOR_IN_USE`)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -282,6 +315,29 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
 
+  /v1/events/{eventId}/workflow:
+    post:
+      tags: [Events]
+      summary: 이벤트 처리 상태 변경
+      operationId: updateEventWorkflow
+      parameters: [{ $ref: "#/components/parameters/EventId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventWorkflowUpdate" }
+      responses:
+        "201":
+          description: 처리 상태가 변경된 이벤트
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventResponse" }
+        "404":
+          description: 이벤트 없음 (`EVENT_NOT_FOUND`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
   /v1/dashboard/summary:
     get:
       tags: [Dashboard]
@@ -328,6 +384,73 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /v1/sms-recipients:
+    get:
+      tags: [SMS Recipients]
+      summary: SMS 수신자 목록
+      operationId: listSmsRecipients
+      responses:
+        "200":
+          description: SMS 수신자 목록
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmsRecipientsResponse" }
+    post:
+      tags: [SMS Recipients]
+      summary: SMS 수신자 생성
+      operationId: createSmsRecipient
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SmsRecipientCreate" }
+      responses:
+        "201":
+          description: 생성된 SMS 수신자
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmsRecipientResponse" }
+
+  /v1/sms-recipients/{recipientId}:
+    get:
+      tags: [SMS Recipients]
+      summary: SMS 수신자 상세
+      operationId: getSmsRecipient
+      parameters: [{ $ref: "#/components/parameters/RecipientId" }]
+      responses:
+        "200":
+          description: SMS 수신자 상세
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmsRecipientResponse" }
+    put:
+      tags: [SMS Recipients]
+      summary: SMS 수신자 수정
+      operationId: updateSmsRecipient
+      parameters: [{ $ref: "#/components/parameters/RecipientId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SmsRecipientUpdate" }
+      responses:
+        "200":
+          description: 수정된 SMS 수신자
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SmsRecipientResponse" }
+    delete:
+      tags: [SMS Recipients]
+      summary: SMS 수신자 삭제
+      operationId: deleteSmsRecipient
+      parameters: [{ $ref: "#/components/parameters/RecipientId" }]
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteResponse" }
     delete:
       tags: [Alerts]
       summary: 경보 삭제
@@ -611,38 +734,22 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
 
-  /v1/bollards/{bollardId}/sensor:
-    post:
-      tags: [Bollards]
-      summary: 첫 1회 센서 연동 (실센서 DEVICE 또는 가상 VIRTUAL)
+  /v1/sensors:
+    get:
+      tags: [Sensors]
+      summary: AWS IoT 피에조 센서 목록 조회
       description: |
-        신규 볼라드(PENDING)의 1회성 센서 온보딩. DEVICE 는 `sensorId` 필수.
-        이후 재연동은 거부되며(`SENSOR_ALREADY_BOUND` 409), 유일한 예외는
-        가상 모드로 시작한 볼라드에 실물 센서를 설치하는 VIRTUAL→DEVICE 전환.
-        미연동(PENDING) 볼라드에는 계류삭을 연결할 수 없다(`BOLLARD_NOT_PROVISIONED` 409).
-      operationId: provisionBollardSensor
-      parameters: [{ $ref: "#/components/parameters/BollardId" }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/BollardSensorBinding" }
+        AWS IoT Core Thing Registry에 실제 등록된 피에조 압전센서만 반환한다.
+        계류삭 레코드의 수동 `sensorId` 값은 인벤토리로 사용하지 않는다. Fleet indexing이
+        꺼져 있으면 `connectivityStatus=UNKNOWN`으로 반환하며 등록 상태와 온라인
+        상태를 혼동하지 않는다. 이미 계류삭에 배정된 장비는 `available=false`다.
+      operationId: listSensors
       responses:
-        "201":
-          description: 연동 완료된 볼라드
+        "200":
+          description: 피에조 센서 목록
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/BollardResponse" }
-        "404":
-          description: 볼라드 없음 (`BOLLARD_NOT_FOUND`)
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
-        "409":
-          description: 이미 연동됨 (`SENSOR_ALREADY_BOUND`)
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              schema: { $ref: "#/components/schemas/SensorsResponse" }
 
 components:
   securitySchemes:
@@ -670,6 +777,11 @@ components:
       in: path
       required: true
       schema: { type: string }
+    RecipientId:
+      name: recipientId
+      in: path
+      required: true
+      schema: { type: string }
       example: alr-20260708-2b6d2eff
     VesselId:
       name: vesselId
@@ -688,6 +800,10 @@ components:
     RiskLevel:
       type: string
       enum: [NORMAL, CAUTION, DANGER]
+
+    EventWorkflowStatus:
+      type: string
+      enum: [NEW, ACKNOWLEDGED, IN_PROGRESS, RESOLVED, FALSE_POSITIVE]
 
     Point:
       type: object
@@ -724,7 +840,7 @@ components:
 
     LineStatus:
       type: object
-      required: [lineId, siteId, berthId, riskLevel, riskScore, updatedAt, layout, deviceOnline]
+      required: [lineId, siteId, berthId, riskLevel, riskScore, updatedAt, layout, deviceOnline, sensorMode]
       properties:
         lineId: { type: string, example: mooring-03 }
         siteId: { type: string, example: yard-a }
@@ -738,7 +854,10 @@ components:
           allOf: [{ $ref: "#/components/schemas/SnapbackZone" }]
           nullable: true
         deviceOnline: { type: boolean, example: true }
-        bollardId: { type: string, nullable: true, description: "센서의 영구 귀속 볼라드(불변, 볼라드당 최대 2개)" }
+        sensorMode: { type: string, enum: [PENDING, DEVICE, VIRTUAL], description: "계류삭별 센서 연동 상태" }
+        sensorId: { type: string, nullable: true, description: "이 계류삭 연결 고리에 부착한 AWS IoT Thing ID" }
+        sensorBoundAt: { type: string, format: date-time, nullable: true }
+        bollardId: { type: string, nullable: true, description: "현재 안벽 연결 지점(볼라드당 최대 2개)" }
         vesselId: { type: string, nullable: true, description: "접안 세션 동안만 연결되는 선박(시간제; 없으면 항상 NORMAL)" }
 
     EventRecord:
@@ -771,6 +890,10 @@ components:
         alertMessage: { type: string, nullable: true }
         acknowledged: { type: boolean }
         acknowledgedAt: { type: string, format: date-time, nullable: true }
+        workflowStatus: { $ref: "#/components/schemas/EventWorkflowStatus" }
+        workflowUpdatedAt: { type: string, format: date-time, nullable: true }
+        workflowNote: { type: string, nullable: true }
+        handledBy: { type: string, nullable: true }
 
     AlertRecord:
       type: object
@@ -785,6 +908,24 @@ components:
         sentAt: { type: string, format: date-time }
         traceId: { type: string }
         messageId: { type: string, nullable: true }
+        smsRecipientCount: { type: integer, example: 2 }
+
+    SmsRecipientRecord:
+      type: object
+      required: [recipientId, name, phoneNumber, enabled, smsOptIn, createdAt, updatedAt]
+      properties:
+        recipientId: { type: string, example: sms-recipient-01 }
+        name: { type: string, example: 현장 안전관리자 }
+        phoneNumber: { type: string, example: "+821012345678" }
+        siteId: { type: string, nullable: true, example: yard-a }
+        berthId: { type: string, nullable: true, example: berth-01 }
+        role: { type: string, nullable: true, example: Safety }
+        enabled: { type: boolean, example: true }
+        smsOptIn: { type: boolean, example: true }
+        notes: { type: string, nullable: true }
+        lastNotifiedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
 
     DashboardSummary:
       type: object
@@ -800,6 +941,7 @@ components:
         activeDangerEvents: { type: integer, example: 1 }
         totalEvents: { type: integer }
         totalAlerts: { type: integer }
+        totalSmsRecipients: { type: integer }
         totalVessels: { type: integer }
         totalBollards: { type: integer }
         generatedAt: { type: string, format: date-time }
@@ -819,10 +961,20 @@ components:
         riskLevel: { $ref: "#/components/schemas/RiskLevel" }
         riskScore: { type: number, minimum: 0, maximum: 1 }
         deviceOnline: { type: boolean }
+        sensorMode: { type: string, enum: [PENDING, DEVICE, VIRTUAL], description: "생성 시 즉시 연동 가능; 생략 시 PENDING" }
+        sensorId: { type: string, description: "DEVICE 모드 필수" }
         lastEventId: { type: string }
         snapbackZone: { $ref: "#/components/schemas/SnapbackZone" }
         bollardId: { type: string }
         vesselId: { type: string }
+
+    LineSensorBinding:
+      type: object
+      required: [sensorMode]
+      description: 계류삭별 첫 센서 연동 요청 (PENDING→DEVICE|VIRTUAL, VIRTUAL→DEVICE)
+      properties:
+        sensorMode: { type: string, enum: [DEVICE, VIRTUAL] }
+        sensorId: { type: string, description: DEVICE 모드 필수, example: piezo-mooring-05 }
 
     LineUpdate:
       type: object
@@ -858,6 +1010,9 @@ components:
         snapbackZone: { $ref: "#/components/schemas/SnapbackZone" }
         alertMessage: { type: string }
         acknowledged: { type: boolean }
+        workflowStatus: { $ref: "#/components/schemas/EventWorkflowStatus" }
+        workflowNote: { type: string }
+        handledBy: { type: string }
 
     EventUpdate:
       type: object
@@ -872,6 +1027,44 @@ components:
         snapbackZone: { $ref: "#/components/schemas/SnapbackZone" }
         alertMessage: { type: string }
         acknowledged: { type: boolean }
+        workflowStatus: { $ref: "#/components/schemas/EventWorkflowStatus" }
+        workflowNote: { type: string, nullable: true }
+        handledBy: { type: string, nullable: true }
+
+    EventWorkflowUpdate:
+      type: object
+      required: [workflowStatus]
+      properties:
+        workflowStatus: { $ref: "#/components/schemas/EventWorkflowStatus" }
+        workflowNote: { type: string, nullable: true }
+        handledBy: { type: string, nullable: true }
+
+    SmsRecipientCreate:
+      type: object
+      required: [name, phoneNumber]
+      properties:
+        recipientId: { type: string, description: 생략 시 자동 생성 }
+        name: { type: string }
+        phoneNumber: { type: string, description: E.164 형식, example: "+821012345678" }
+        siteId: { type: string, nullable: true }
+        berthId: { type: string, nullable: true }
+        role: { type: string, nullable: true }
+        enabled: { type: boolean, default: true }
+        smsOptIn: { type: boolean, default: true }
+        notes: { type: string, nullable: true }
+
+    SmsRecipientUpdate:
+      type: object
+      description: 제공된 필드만 갱신 (부분 수정)
+      properties:
+        name: { type: string }
+        phoneNumber: { type: string, description: E.164 형식, example: "+821012345678" }
+        siteId: { type: string, nullable: true }
+        berthId: { type: string, nullable: true }
+        role: { type: string, nullable: true }
+        enabled: { type: boolean }
+        smsOptIn: { type: boolean }
+        notes: { type: string, nullable: true }
 
     Error:
       type: object
@@ -883,8 +1076,9 @@ components:
           description: >
             VALIDATION_ERROR / DUPLICATE_EVENT / ALREADY_EXISTS / LINE_NOT_FOUND /
             EVENT_NOT_FOUND / ALERT_NOT_FOUND / VESSEL_NOT_FOUND / BOLLARD_NOT_FOUND /
-            BOLLARD_FULL / BOLLARD_IN_USE / BOLLARD_NOT_PROVISIONED /
-            SENSOR_ALREADY_BOUND / LINE_MOORED / ROUTE_NOT_FOUND / INTERNAL_ERROR
+            BOLLARD_FULL / BOLLARD_IN_USE / LINE_SENSOR_NOT_BOUND /
+            SENSOR_LINE_MISMATCH / SENSOR_ALREADY_BOUND / SENSOR_IN_USE / SMS_RECIPIENT_NOT_FOUND /
+            LINE_MOORED / ROUTE_NOT_FOUND / INTERNAL_ERROR
         message: { type: string }
 
     # --- 공통 응답 envelope --------------------------------------------------
@@ -963,6 +1157,22 @@ components:
             data:
               type: array
               items: { $ref: "#/components/schemas/AlertRecord" }
+
+    SmsRecipientResponse:
+      allOf:
+        - $ref: "#/components/schemas/EnvelopeBase"
+        - type: object
+          properties:
+            data: { $ref: "#/components/schemas/SmsRecipientRecord" }
+
+    SmsRecipientsResponse:
+      allOf:
+        - $ref: "#/components/schemas/EnvelopeBase"
+        - type: object
+          properties:
+            data:
+              type: array
+              items: { $ref: "#/components/schemas/SmsRecipientRecord" }
 
     DeleteResponse:
       allOf:
@@ -1044,7 +1254,7 @@ components:
               type: array
               items: { $ref: "#/components/schemas/Vessel" }
 
-    # --- bollards (fixed shore assets) --------------------------------------
+    # --- bollards (fixed shore attachment points) ---------------------------
     Bollard:
       type: object
       required: [bollardId, siteId, berthId, positionM, createdAt, updatedAt]
@@ -1055,13 +1265,6 @@ components:
         positionM: { type: number, description: "선석 서쪽 끝 기준 안벽 위치(m)", example: 40 }
         label: { type: string, nullable: true, example: B-01 }
         twinSlot: { type: integer, nullable: true, description: "바인딩된 디지털 트윈 포스트 번호(1-based)" }
-        sensorMode:
-          type: string
-          enum: [PENDING, DEVICE, VIRTUAL]
-          description: "첫 1회 센서 연동 상태: PENDING(미연동) → DEVICE(실센서) | VIRTUAL(가상 모드)"
-          example: DEVICE
-        sensorId: { type: string, nullable: true, description: 실센서 장비 ID (DEVICE 모드), example: ae-0001 }
-        sensorBoundAt: { type: string, format: date-time, nullable: true, description: 센서 연동 시각 }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
 
@@ -1075,19 +1278,6 @@ components:
         positionM: { type: number }
         label: { type: string }
         twinSlot: { type: integer, description: 디지털 트윈 포스트 번호(1-based) }
-        sensorMode:
-          type: string
-          enum: [PENDING, DEVICE, VIRTUAL]
-          description: 생성 시 즉시 연동 가능 (생략 시 PENDING — 이후 /sensor 로 1회 연동)
-        sensorId: { type: string, description: DEVICE 모드 필수 }
-
-    BollardSensorBinding:
-      type: object
-      required: [sensorMode]
-      description: 첫 1회 센서 연동 요청 (PENDING→DEVICE|VIRTUAL, 이후 VIRTUAL→DEVICE 만 허용)
-      properties:
-        sensorMode: { type: string, enum: [DEVICE, VIRTUAL] }
-        sensorId: { type: string, description: DEVICE 모드 필수, example: ae-0013 }
 
     BollardUpdate:
       type: object
@@ -1114,6 +1304,37 @@ components:
             data:
               type: array
               items: { $ref: "#/components/schemas/Bollard" }
+
+    # --- IoT piezo sensor inventory ----------------------------------------
+    Sensor:
+      type: object
+      required: [sensorId, thingName, displayName, sensorKind, source, registrationStatus, connectivityStatus, available]
+      properties:
+        sensorId: { type: string, description: AWS IoT Thing 이름, example: piezo-mooring-05 }
+        thingName: { type: string, example: piezo-mooring-05 }
+        displayName: { type: string, example: 5번 계류삭 피에조 }
+        sensorKind: { type: string, enum: [PIEZO], description: 피에조 압전센서 }
+        source: { type: string, enum: [AWS_IOT_CORE] }
+        registrationStatus: { type: string, enum: [REGISTERED] }
+        connectivityStatus: { type: string, enum: [CONNECTED, DISCONNECTED, UNKNOWN] }
+        lastConnectedAt: { type: string, format: date-time, nullable: true }
+        siteId: { type: string, nullable: true }
+        berthId: { type: string, nullable: true }
+        assignedLineId: { type: string, nullable: true, description: 현재 전용 배정된 계류삭 }
+        assignedBollardId: { type: string, nullable: true }
+        assignedBollardLabel: { type: string, nullable: true }
+        assignedVesselId: { type: string, nullable: true }
+        assignedBerthId: { type: string, nullable: true }
+        available: { type: boolean }
+
+    SensorsResponse:
+      allOf:
+        - $ref: "#/components/schemas/EnvelopeBase"
+        - type: object
+          properties:
+            data:
+              type: array
+              items: { $ref: "#/components/schemas/Sensor" }
 
     # --- berthing workflow --------------------------------------------------
     BerthingRequest:

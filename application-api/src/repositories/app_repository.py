@@ -26,6 +26,7 @@ from models.records import (
     EventRecord,
     LineLayout,
     LineStatus,
+    SmsRecipientRecord,
     VesselRecord,
 )
 
@@ -48,23 +49,12 @@ def _seed_vessels() -> List[VesselRecord]:
 
 
 def _seed_bollards() -> List[BollardRecord]:
-    """Fixed shore bollards carrying the sensors — every 20 m along each berth.
-
-    Seeds cover all three onboarding states: berth-01 posts run real sensors
-    (DEVICE), berth-02 posts 07-09 run simulated (VIRTUAL) and 10-12 are still
-    awaiting their one-time sensor provisioning (PENDING).
-    """
+    """Fixed shore attachment points — every 20 m along each berth."""
     now = utcnow_iso()
     out: List[BollardRecord] = []
     n = 1
     for berth_id in ("berth-01", "berth-02"):
         for k in range(6):
-            if n <= 6:
-                mode, sensor_id, bound = records.SENSOR_DEVICE, f"ae-{n:04d}", now
-            elif n <= 9:
-                mode, sensor_id, bound = records.SENSOR_VIRTUAL, None, now
-            else:
-                mode, sensor_id, bound = records.SENSOR_PENDING, None, None
             out.append(
                 BollardRecord(
                     bollardId=f"bollard-{n:02d}",
@@ -74,9 +64,6 @@ def _seed_bollards() -> List[BollardRecord]:
                     createdAt=now,
                     updatedAt=now,
                     label=f"B-{n:02d}",
-                    sensorMode=mode,
-                    sensorId=sensor_id,
-                    sensorBoundAt=bound,
                 )
             )
             n += 1
@@ -85,11 +72,11 @@ def _seed_bollards() -> List[BollardRecord]:
 
 def _seed_lines() -> List[LineStatus]:
     now = utcnow_iso()
-    # (lineId, home bollard, berth, moored vessel, layout)
+    # (lineId, quay bollard, berth, moored vessel, sensor mode/id, layout)
     specs = [
-        ("mooring-01", "bollard-01", "berth-01", "vessel-01", LineLayout(120.0, 80.0, 200.0)),
-        ("mooring-02", "bollard-04", "berth-01", "vessel-01", LineLayout(180.0, 90.0, 160.0)),
-        ("mooring-03", "bollard-08", "berth-02", "vessel-02", LineLayout(150.0, 110.0, 130.0)),
+        ("mooring-01", "bollard-01", "berth-01", "vessel-01", records.SENSOR_DEVICE, "ae-0001", LineLayout(120.0, 80.0, 200.0)),
+        ("mooring-02", "bollard-04", "berth-01", "vessel-01", records.SENSOR_DEVICE, "ae-0002", LineLayout(180.0, 90.0, 160.0)),
+        ("mooring-03", "bollard-08", "berth-02", "vessel-02", records.SENSOR_VIRTUAL, None, LineLayout(150.0, 110.0, 130.0)),
     ]
     return [
         LineStatus(
@@ -100,10 +87,30 @@ def _seed_lines() -> List[LineStatus]:
             riskScore=0.0,
             updatedAt=now,
             layout=layout,
+            deviceOnline=mode == records.SENSOR_VIRTUAL,
+            sensorMode=mode,
+            sensorId=sensor_id,
+            sensorBoundAt=now if mode != records.SENSOR_PENDING else None,
             bollardId=bollard_id,
             vesselId=vessel_id,
         )
-        for line_id, bollard_id, berth_id, vessel_id, layout in specs
+        for line_id, bollard_id, berth_id, vessel_id, mode, sensor_id, layout in specs
+    ]
+
+
+def _seed_sms_recipients() -> List[SmsRecipientRecord]:
+    now = utcnow_iso()
+    return [
+        SmsRecipientRecord(
+            recipientId="sms-recipient-01",
+            name="현장 안전관리자",
+            phoneNumber="+821012345678",
+            siteId="yard-a",
+            role="Safety",
+            createdAt=now,
+            updatedAt=now,
+            notes="로컬 데모용 번호입니다. 실제 배포 전 운영 번호로 교체하세요.",
+        )
     ]
 
 
@@ -114,6 +121,7 @@ class InMemoryAppRepository:
         self._lines: dict[str, LineStatus] = {}
         self._events: dict[str, EventRecord] = {}
         self._alerts: dict[str, AlertRecord] = {}
+        self._sms_recipients: dict[str, SmsRecipientRecord] = {}
         self._connections: set[str] = set()
         self._seen_events: set[str] = set()
         self._vessels: dict[str, VesselRecord] = {}
@@ -125,6 +133,8 @@ class InMemoryAppRepository:
                 self._bollards[bollard.bollardId] = bollard
             for line in _seed_lines():
                 self._lines[line.lineId] = line
+            for recipient in _seed_sms_recipients():
+                self._sms_recipients[recipient.recipientId] = recipient
 
     # --- idempotency ---
     def is_duplicate(self, event_id: str) -> bool:
@@ -221,6 +231,8 @@ class InMemoryAppRepository:
             raise AppError(EVENT_NOT_FOUND, f"eventId {event_id} was not found", 404)
         event.acknowledged = True
         event.acknowledgedAt = utcnow_iso()
+        event.workflowStatus = records.WORKFLOW_ACKNOWLEDGED
+        event.workflowUpdatedAt = event.acknowledgedAt
         return event
 
     def delete_event(self, event_id: str) -> bool:
@@ -243,6 +255,22 @@ class InMemoryAppRepository:
     def delete_alert(self, alert_id: str) -> bool:
         return self._alerts.pop(alert_id, None) is not None
 
+    # --- SMS recipients ---
+    def put_sms_recipient(self, recipient: SmsRecipientRecord) -> None:
+        self._sms_recipients[recipient.recipientId] = recipient
+
+    def get_sms_recipient(self, recipient_id: str) -> Optional[SmsRecipientRecord]:
+        return self._sms_recipients.get(recipient_id)
+
+    def list_sms_recipients(self) -> List[SmsRecipientRecord]:
+        return sorted(
+            self._sms_recipients.values(),
+            key=lambda r: (r.siteId or "", r.berthId or "", r.name, r.recipientId),
+        )
+
+    def delete_sms_recipient(self, recipient_id: str) -> bool:
+        return self._sms_recipients.pop(recipient_id, None) is not None
+
     # --- websocket connections ---
     def add_connection(self, connection_id: str) -> None:
         self._connections.add(connection_id)
@@ -261,7 +289,8 @@ class InMemoryAppRepository:
             counts[line.riskLevel] = counts.get(line.riskLevel, 0) + 1
         unacked = [
             e for e in self._events.values()
-            if e.riskLevel == records.DANGER and not e.acknowledged
+            if e.riskLevel == records.DANGER
+            and e.workflowStatus not in (records.WORKFLOW_RESOLVED, records.WORKFLOW_FALSE_POSITIVE)
         ]
         return {
             "totalLines": len(lines),
@@ -269,6 +298,7 @@ class InMemoryAppRepository:
             "activeDangerEvents": len(unacked),
             "totalEvents": len(self._events),
             "totalAlerts": len(self._alerts),
+            "totalSmsRecipients": len(self._sms_recipients),
             "totalVessels": len(self._vessels),
             "totalBollards": len(self._bollards),
             "generatedAt": utcnow_iso(),
@@ -298,6 +328,9 @@ class DynamoAppRepository(InMemoryAppRepository):
         self._alerts_tbl = ddb.Table(config.ALERTS_TABLE) if config.ALERTS_TABLE else None
         self._vessels_tbl = ddb.Table(config.VESSELS_TABLE) if config.VESSELS_TABLE else None
         self._bollards_tbl = ddb.Table(config.BOLLARDS_TABLE) if config.BOLLARDS_TABLE else None
+        self._sms_recipients_tbl = (
+            ddb.Table(config.SMS_RECIPIENTS_TABLE) if config.SMS_RECIPIENTS_TABLE else None
+        )
         self._connections_tbl = (
             ddb.Table(config.CONNECTIONS_TABLE) if config.CONNECTIONS_TABLE else None
         )
@@ -427,6 +460,8 @@ class DynamoAppRepository(InMemoryAppRepository):
             raise AppError(EVENT_NOT_FOUND, f"eventId {event_id} was not found", 404)
         event.acknowledged = True
         event.acknowledgedAt = utcnow_iso()
+        event.workflowStatus = records.WORKFLOW_ACKNOWLEDGED
+        event.workflowUpdatedAt = event.acknowledgedAt
         self.put_event(event)
         return event
 
@@ -469,6 +504,35 @@ class DynamoAppRepository(InMemoryAppRepository):
         self._alerts_tbl.delete_item(Key={"alertId": alert_id})
         return existed
 
+    # --- SMS recipients ---
+    def put_sms_recipient(self, recipient: SmsRecipientRecord) -> None:
+        if self._sms_recipients_tbl is not None:
+            self._sms_recipients_tbl.put_item(Item=self._to_item(recipient.to_dict()))
+
+    def get_sms_recipient(self, recipient_id: str) -> Optional[SmsRecipientRecord]:
+        if self._sms_recipients_tbl is None:
+            return None
+        resp = self._sms_recipients_tbl.get_item(Key={"recipientId": recipient_id})
+        item = resp.get("Item")
+        return _sms_recipient_from_dict(self._from_item(item)) if item else None
+
+    def list_sms_recipients(self) -> List[SmsRecipientRecord]:
+        if self._sms_recipients_tbl is None:
+            return []
+        items = self._sms_recipients_tbl.scan().get("Items", [])
+        recipients = [_sms_recipient_from_dict(self._from_item(i)) for i in items]
+        return sorted(
+            recipients,
+            key=lambda r: (r.siteId or "", r.berthId or "", r.name, r.recipientId),
+        )
+
+    def delete_sms_recipient(self, recipient_id: str) -> bool:
+        if self._sms_recipients_tbl is None:
+            return False
+        existed = self.get_sms_recipient(recipient_id) is not None
+        self._sms_recipients_tbl.delete_item(Key={"recipientId": recipient_id})
+        return existed
+
     # --- websocket connections (persisted in DynamoDB) ---
     def add_connection(self, connection_id: str) -> None:
         if self._connections_tbl is None:
@@ -502,13 +566,18 @@ class DynamoAppRepository(InMemoryAppRepository):
         for line in lines:
             counts[line.riskLevel] = counts.get(line.riskLevel, 0) + 1
         events = self.list_events(limit=1000)
-        unacked = [e for e in events if e.riskLevel == records.DANGER and not e.acknowledged]
+        unacked = [
+            e for e in events
+            if e.riskLevel == records.DANGER
+            and e.workflowStatus not in (records.WORKFLOW_RESOLVED, records.WORKFLOW_FALSE_POSITIVE)
+        ]
         return {
             "totalLines": len(lines),
             "riskCounts": counts,
             "activeDangerEvents": len(unacked),
             "totalEvents": len(events),
             "totalAlerts": len(self.list_alerts(limit=1000)),
+            "totalSmsRecipients": len(self.list_sms_recipients()),
             "totalVessels": len(self.list_vessels()),
             "totalBollards": len(self.list_bollards()),
             "generatedAt": utcnow_iso(),
@@ -527,6 +596,7 @@ def _zone_from_dict(d):
 
 def _line_from_dict(d: dict) -> LineStatus:
     layout = d.get("layout", {})
+    sensor_mode = d.get("sensorMode", records.SENSOR_PENDING)
     return LineStatus(
         lineId=d["lineId"],
         siteId=d["siteId"],
@@ -541,7 +611,14 @@ def _line_from_dict(d: dict) -> LineStatus:
         ),
         lastEventId=d.get("lastEventId"),
         snapbackZone=_zone_from_dict(d.get("snapbackZone")),
-        deviceOnline=d.get("deviceOnline", True),
+        deviceOnline=(
+            bool(d.get("deviceOnline", False))
+            if sensor_mode != records.SENSOR_PENDING
+            else False
+        ),
+        sensorMode=sensor_mode,
+        sensorId=d.get("sensorId"),
+        sensorBoundAt=d.get("sensorBoundAt"),
         bollardId=d.get("bollardId"),
         vesselId=d.get("vesselId"),
     )
@@ -557,9 +634,6 @@ def _bollard_from_dict(d: dict) -> BollardRecord:
         updatedAt=d.get("updatedAt", ""),
         label=d.get("label"),
         twinSlot=(int(d["twinSlot"]) if d.get("twinSlot") is not None else None),
-        sensorMode=d.get("sensorMode", records.SENSOR_PENDING),
-        sensorId=d.get("sensorId"),
-        sensorBoundAt=d.get("sensorBoundAt"),
     )
 
 
@@ -599,6 +673,10 @@ def _event_from_dict(d: dict) -> EventRecord:
         alertMessage=d.get("alertMessage"),
         acknowledged=d.get("acknowledged", False),
         acknowledgedAt=d.get("acknowledgedAt"),
+        workflowStatus=d.get("workflowStatus", records.WORKFLOW_NEW),
+        workflowUpdatedAt=d.get("workflowUpdatedAt"),
+        workflowNote=d.get("workflowNote"),
+        handledBy=d.get("handledBy"),
     )
 
 
@@ -613,6 +691,24 @@ def _alert_from_dict(d: dict) -> AlertRecord:
         sentAt=d["sentAt"],
         traceId=d["traceId"],
         messageId=d.get("messageId"),
+        smsRecipientCount=int(d.get("smsRecipientCount", 0)),
+    )
+
+
+def _sms_recipient_from_dict(d: dict) -> SmsRecipientRecord:
+    return SmsRecipientRecord(
+        recipientId=d["recipientId"],
+        name=d["name"],
+        phoneNumber=d["phoneNumber"],
+        siteId=d.get("siteId"),
+        berthId=d.get("berthId"),
+        role=d.get("role"),
+        enabled=bool(d.get("enabled", True)),
+        smsOptIn=bool(d.get("smsOptIn", True)),
+        notes=d.get("notes"),
+        lastNotifiedAt=d.get("lastNotifiedAt"),
+        createdAt=d.get("createdAt", ""),
+        updatedAt=d.get("updatedAt", ""),
     )
 
 

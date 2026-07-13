@@ -4,25 +4,29 @@ A single router Lambda serving all ``/v1`` routes plus self-hosted API docs.
 
     Lines    GET/POST         /v1/lines
              GET/PUT/DELETE   /v1/lines/{lineId}
+             POST             /v1/lines/{lineId}/sensor  (계류삭별 피에조 센서 연동)
     Events   GET/POST         /v1/events            (GET query: lineId, riskLevel, limit)
              GET/PUT/DELETE   /v1/events/{eventId}
              POST             /v1/events/{eventId}/ack
+             POST             /v1/events/{eventId}/workflow
     Dashboard GET             /v1/dashboard/summary
     Alerts   GET              /v1/alerts            (query: limit)
              GET/DELETE       /v1/alerts/{alertId}
              POST             /v1/alerts/test
+    SMS      GET/POST          /v1/sms-recipients
+             GET/PUT/DELETE    /v1/sms-recipients/{recipientId}
     Vessels  GET/POST         /v1/vessels
              GET/PUT/DELETE   /v1/vessels/{vesselId}
              POST             /v1/vessels/{vesselId}/berthing   (접안: 라인 자동 귀속)
              POST             /v1/vessels/{vesselId}/departure  (출항: 라인 해제)
-    Bollards GET/POST         /v1/bollards          (안벽 고정 센서 자산)
+    Bollards GET/POST         /v1/bollards          (안벽 연결 지점 자산)
              GET/PUT/DELETE   /v1/bollards/{bollardId}
-             POST             /v1/bollards/{bollardId}/sensor  (첫 1회 센서 연동/가상 모드)
+    Sensors  GET              /v1/sensors           (AWS IoT 피에조 센서 인벤토리)
     Docs     GET              /docs                 (Swagger UI)
              GET              /openapi.yaml         (OpenAPI spec)
 
-Reads come from query_service, writes from command_service - all against the
-repository only (never IoT/ML directly).
+Reads come from query_service, writes from command_service.  Domain reads use
+the repository; the sensor inventory read is sourced from the AWS IoT registry.
 """
 from __future__ import annotations
 
@@ -72,6 +76,9 @@ def _route(event: dict, repo):
             return command_service.update_line(repo, line_id, rest.parse_body(event))
         if method == "DELETE":
             return command_service.delete_line(repo, line_id)
+    # one-time piezo onboarding for an individual mooring line
+    if len(seg) == 3 and seg[0] == "lines" and seg[2] == "sensor" and method == "POST":
+        return command_service.provision_line_sensor(repo, seg[1], rest.parse_body(event))
 
     # --- events ---
     if seg == ["events"]:
@@ -86,6 +93,8 @@ def _route(event: dict, repo):
             return command_service.create_event(repo, rest.parse_body(event))
     if len(seg) == 3 and seg[0] == "events" and seg[2] == "ack" and method == "POST":
         return query_service.ack_event(repo, seg[1])
+    if len(seg) == 3 and seg[0] == "events" and seg[2] == "workflow" and method == "POST":
+        return command_service.update_event_workflow(repo, seg[1], rest.parse_body(event))
     if len(seg) == 2 and seg[0] == "events":
         event_id = seg[1]
         if method == "GET":
@@ -112,6 +121,21 @@ def _route(event: dict, repo):
         if method == "DELETE":
             return command_service.delete_alert(repo, alert_id)
 
+    # --- SMS recipients ---
+    if seg == ["sms-recipients"]:
+        if method == "GET":
+            return query_service.list_sms_recipients(repo)
+        if method == "POST":
+            return command_service.create_sms_recipient(repo, rest.parse_body(event))
+    if len(seg) == 2 and seg[0] == "sms-recipients":
+        recipient_id = seg[1]
+        if method == "GET":
+            return query_service.get_sms_recipient(repo, recipient_id)
+        if method == "PUT":
+            return command_service.update_sms_recipient(repo, recipient_id, rest.parse_body(event))
+        if method == "DELETE":
+            return command_service.delete_sms_recipient(repo, recipient_id)
+
     # --- vessels ---
     if seg == ["vessels"]:
         if method == "GET":
@@ -133,15 +157,15 @@ def _route(event: dict, repo):
         if method == "DELETE":
             return command_service.delete_vessel(repo, vessel_id)
 
-    # --- bollards (fixed shore assets carrying the sensors) ---
+    # --- sensor inventory + bollards (fixed shore attachment assets) ---
+    if seg == ["sensors"] and method == "GET":
+        return query_service.list_sensors(repo)
+
     if seg == ["bollards"]:
         if method == "GET":
             return query_service.list_bollards(repo)
         if method == "POST":
             return command_service.create_bollard(repo, rest.parse_body(event))
-    # one-time sensor onboarding (첫 1회 센서 연동 / 가상 모드 선택)
-    if len(seg) == 3 and seg[0] == "bollards" and seg[2] == "sensor" and method == "POST":
-        return command_service.provision_bollard_sensor(repo, seg[1], rest.parse_body(event))
     if len(seg) == 2 and seg[0] == "bollards":
         bollard_id = seg[1]
         if method == "GET":

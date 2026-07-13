@@ -83,6 +83,7 @@ Globals:
         CONNECTIONS_TABLE: !Ref ConnectionsTable
         VESSELS_TABLE: !Ref VesselsTable
         BOLLARDS_TABLE: !Ref BollardsTable
+        SMS_RECIPIENTS_TABLE: !Ref SmsRecipientsTable
         SNS_TOPIC_ARN: !Ref AlertsTopic
         SAGEMAKER_ENDPOINT: !Ref SageMakerEndpointName
         BEDROCK_MODEL_ID: !Ref BedrockModelId
@@ -163,6 +164,18 @@ Resources:
         - AttributeName: bollardId
           KeyType: HASH
 
+  SmsRecipientsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-sms-recipients"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recipientId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recipientId
+          KeyType: HASH
+
   # -------------------------------------------------------------------------
   # SNS topic (worker evacuation alerts)
   # -------------------------------------------------------------------------
@@ -201,6 +214,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -250,6 +264,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -272,7 +287,9 @@ Resources:
           Type: IoTRule
           Properties:
             AwsIotSqlVersion: "2016-03-23"
-            Sql: !Sub "SELECT * FROM '${PiezoTopicFilter}'"
+            # MQTT topic: aesentinel/{sensorId}/piezo. Carry the topic Thing id
+            # into the payload so ingestion can verify sensorId ↔ lineId.
+            Sql: !Sub "SELECT *, topic(2) AS topicSensorId FROM '${PiezoTopicFilter}'"
 
   # -------------------------------------------------------------------------
   # Lambda: REST API router (all /v1 routes)
@@ -286,6 +303,7 @@ Resources:
       Environment:
         Variables:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+          IOT_SENSOR_DISCOVERY_ENABLED: "true"
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
@@ -293,6 +311,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -302,6 +321,12 @@ Resources:
               Effect: Allow
               Action: execute-api:ManageConnections
               Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+            - Sid: IoTSensorDiscovery
+              Effect: Allow
+              Action:
+                - iot:ListThings
+                - iot:GetThingConnectivityData
+              Resource: "*"
       # One event per method (NOT ANY) so OPTIONS is left to API Gateway's
       # automatic CORS preflight handling (which bypasses the JWT authorizer).
       Events:
@@ -539,6 +564,8 @@ Outputs:
     Value: !Ref VesselsTable
   BollardsTableName:
     Value: !Ref BollardsTable
+  SmsRecipientsTableName:
+    Value: !Ref SmsRecipientsTable
   IoTTopicFilter:
     Value: !Ref IoTTopicFilter
   UserPoolId:

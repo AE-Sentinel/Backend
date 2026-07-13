@@ -1,9 +1,9 @@
 """Wire contracts crossing service boundaries.
 
 These mirror docs/packages/contracts:
-- IoT -> Backend:        ae-feature-event.v1  (common event envelope)
+- IoT -> Backend:        ae-feature-event.v2  (line-eye piezo identity + features)
 - Backend (internal):    ValidatedFeatureEvent
-- Backend -> ML:         inference-request.v1
+- Backend -> ML:         inference-request.v2 (window model input)
 - ML -> Backend:         inference-response.v1
 - Backend -> Frontend:   ws-risk-message.v1
 """
@@ -44,7 +44,7 @@ class ValidatedFeatureEvent:
 def build_inference_request(
     evt: ValidatedFeatureEvent, request_id: str, model_input: Optional[dict] = None
 ) -> dict:
-    """Assemble the Backend -> SageMaker request (inference-request.v1).
+    """Assemble the Backend -> SageMaker request (inference-request.v2).
 
     ``model_input`` overrides the feature set sent to the model — the port
     window model passes its pre-assembled window vector here. When omitted

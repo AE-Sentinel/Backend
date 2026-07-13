@@ -15,7 +15,7 @@ resolve_s3 = true
 confirm_changeset = false
 # Live SageMaker endpoint (port-window XGBoost). Keep set so redeploys don't
 # revert the inference path to the built-in mock classifier.
-parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window"
+parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window CallbackUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/ LogoutUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/"
 
 [default.sync.parameters]
 watch = false
