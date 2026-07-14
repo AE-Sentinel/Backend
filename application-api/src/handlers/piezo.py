@@ -34,6 +34,35 @@ def handler(event, context=None):
             )
         feature_event = piezo_adapter.to_feature_event(event, line, sensor_id)
         ignored = piezo_adapter.ignore_reason(feature_event, line)
+        if ignored == piezo_adapter.BELOW_ACTIVE_FREQUENCY:
+            # Idle/slack-band values are still real, current measurements. The
+            # dashboard must keep updating in realtime, so publish the raw
+            # reading over WebSocket — only ML inference/event creation is
+            # skipped for the sub-floor band.
+            published = sensor_presence.publish_piezo_reading(repo, line, feature_event)
+            if published is None:
+                log.info(
+                    "piezo ignored %s (%.2f Hz): OUT_OF_ORDER_READING",
+                    feature_event["eventId"],
+                    feature_event["payload"]["context"]["structuralFreqHz"],
+                )
+                return {
+                    "status": "IGNORED",
+                    "reason": piezo_adapter.OUT_OF_ORDER_READING,
+                    "eventId": feature_event["eventId"],
+                    "freqHz": feature_event["payload"]["context"]["structuralFreqHz"],
+                }
+            log.info(
+                "piezo telemetry-only %s (%.2f Hz): below active floor, inference skipped",
+                feature_event["eventId"],
+                feature_event["payload"]["context"]["structuralFreqHz"],
+            )
+            return {
+                "status": "TELEMETRY_ONLY",
+                "reason": piezo_adapter.BELOW_ACTIVE_FREQUENCY,
+                "eventId": feature_event["eventId"],
+                "freqHz": feature_event["payload"]["context"]["structuralFreqHz"],
+            }
         if ignored:
             sensor_presence.record_ignored_reading(repo, line)
             log.info(
@@ -60,7 +89,7 @@ def handler(event, context=None):
             )
             return {
                 "status": "IGNORED",
-                "reason": "OUT_OF_ORDER_READING",
+                "reason": piezo_adapter.OUT_OF_ORDER_READING,
                 "eventId": feature_event["eventId"],
                 "freqHz": feature_event["payload"]["context"]["structuralFreqHz"],
             }

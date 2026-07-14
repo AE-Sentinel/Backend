@@ -29,6 +29,14 @@ from models.contracts import SCHEMA_VERSION
 FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "8.0"))
 FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "32.0"))
 
+# ignore_reason codes. BELOW_ACTIVE_FREQUENCY is the only telemetry-grade one:
+# the value is a real current measurement (idle/slack band) and may be shown
+# live on the dashboard — it just must not produce an ML event.
+BELOW_ACTIVE_FREQUENCY = "BELOW_ACTIVE_FREQUENCY"
+STALE_READING = "STALE_READING"
+FUTURE_READING = "FUTURE_READING"
+OUT_OF_ORDER_READING = "OUT_OF_ORDER_READING"
+
 
 def _env_float(name: str, default: float) -> float:
     try:
@@ -64,30 +72,33 @@ def load_ratio(freq_hz: float) -> float:
 
 
 def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> str | None:
-    """Classify idle/noise, delayed and out-of-order device readings.
+    """Classify delayed, out-of-order and idle-band device readings.
 
-    The default active floor equals the calibrated slack baseline (8 Hz), so
-    observed 1/4/6 Hz idle artefacts do not create ML events. Device timestamps
-    protect the dashboard from delayed MQTT/offline-queue replays.
+    Time validity is checked first: a reading must be current and in order
+    before it can count as telemetry at all. Only then is the active floor
+    applied — BELOW_ACTIVE_FREQUENCY readings (default floor = calibrated
+    slack baseline 8 Hz) are published as live telemetry by the handler but
+    never create ML events, so 1/4/6 Hz idle artefacts cannot spam the model.
     """
     context = feature_event["payload"]["context"]
     freq_hz = float(context["structuralFreqHz"])
-    active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
-    if freq_hz < active_floor:
-        return "BELOW_ACTIVE_FREQUENCY"
 
     occurred = _utc_datetime(feature_event["occurredAt"])
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     max_age = max(0.0, _env_float("PIEZO_MAX_EVENT_AGE_SECONDS", 30.0))
     future_skew = max(0.0, _env_float("PIEZO_MAX_FUTURE_SKEW_SECONDS", 5.0))
     if max_age and (current - occurred).total_seconds() > max_age:
-        return "STALE_READING"
+        return STALE_READING
     if (occurred - current).total_seconds() > future_skew:
-        return "FUTURE_READING"
+        return FUTURE_READING
 
     previous = getattr(line, "lastMeasurementAt", None)
     if previous and occurred <= _utc_datetime(previous):
-        return "OUT_OF_ORDER_READING"
+        return OUT_OF_ORDER_READING
+
+    active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
+    if freq_hz < active_floor:
+        return BELOW_ACTIVE_FREQUENCY
     return None
 
 

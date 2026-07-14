@@ -94,18 +94,52 @@ class PiezoIngestionTest(unittest.TestCase):
     @patch("handlers.piezo.inference_service.run")
     @patch("services.sensor_presence.realtime.push")
     @patch("handlers.piezo.get_repository")
-    def test_idle_frequency_is_ignored_before_inference(self, get_repository, push, run) -> None:
-        del push
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_idle_frequency_publishes_telemetry_without_inference(self, get_repository, push, run) -> None:
         get_repository.return_value = self.repo
         reading = raw_reading(event_id="evt-idle")
         reading["payload"]["freqHz"] = 6.0
 
         result = piezo.handler(reading)
 
-        self.assertEqual("IGNORED", result["status"])
+        self.assertEqual("TELEMETRY_ONLY", result["status"])
         self.assertEqual("BELOW_ACTIVE_FREQUENCY", result["reason"])
         run.assert_not_called()
         self.assertIsNone(self.repo.get_event("evt-idle"))
+        # The raw idle reading still reaches the dashboard in realtime.
+        message = push.call_args.args[1]
+        self.assertEqual("sensor.reading.received", message["type"])
+        self.assertEqual(6.0, message["data"]["measurement"]["freqHz"])
+        line = self.repo.get_line("mooring-01")
+        self.assertTrue(line.deviceOnline)
+        self.assertEqual("2026-07-13T09:00:00.000Z", line.lastMeasurementAt)
+
+    @patch("handlers.piezo.inference_service.run")
+    @patch("services.sensor_presence.realtime.push")
+    @patch("handlers.piezo.get_repository")
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_out_of_order_idle_frequency_is_ignored(self, get_repository, push, run) -> None:
+        get_repository.return_value = self.repo
+        newer = raw_reading(event_id="evt-newer")
+        newer["payload"]["freqHz"] = 6.5
+        self.assertEqual("TELEMETRY_ONLY", piezo.handler(newer)["status"])
+        push.reset_mock()
+
+        older = raw_reading(event_id="evt-older")
+        older["payload"]["freqHz"] = 6.0
+        older["occurredAt"] = "2026-07-13T08:59:59.000Z"
+
+        result = piezo.handler(older)
+
+        self.assertEqual("IGNORED", result["status"])
+        self.assertEqual("OUT_OF_ORDER_READING", result["reason"])
+        run.assert_not_called()
+        # Presence still updates, but no stale measurement reaches the UI.
+        message = push.call_args.args[1]
+        self.assertEqual("line.status.updated", message["type"])
+        self.assertNotIn("measurement", message["data"])
+        line = self.repo.get_line("mooring-01")
+        self.assertEqual("2026-07-13T09:00:00.000Z", line.lastMeasurementAt)
 
     @patch("handlers.piezo.inference_service.run")
     @patch("services.sensor_presence.realtime.push")
