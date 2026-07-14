@@ -158,6 +158,8 @@ def create_line(repo, body: dict) -> dict:
         # Binding proves ownership, not connectivity. The first accepted IoT
         # event flips deviceOnline to true in inference_service.
         deviceOnline=(bool(body.get("deviceOnline", False)) if mode != records.SENSOR_PENDING else False),
+        lastSeenAt=None,
+        lastMeasurementAt=None,
         sensorMode=mode,
         sensorId=sensor_id,
         sensorBoundAt=now if mode != records.SENSOR_PENDING else None,
@@ -208,6 +210,7 @@ def update_line(repo, line_id: str, body: dict) -> dict:
         line.riskScore = 0.0
     if line.sensorMode == records.SENSOR_PENDING:
         line.deviceOnline = False
+        line.lastSeenAt = None
     line.updatedAt = utcnow_iso()
     repo.upsert_line_status(line)
     return line.to_dict()
@@ -254,6 +257,8 @@ def provision_line_sensor(repo, line_id: str, body: dict) -> dict:
     line.sensorId = sensor_id
     line.sensorBoundAt = utcnow_iso()
     line.deviceOnline = False
+    line.lastSeenAt = None
+    line.lastMeasurementAt = None
     line.updatedAt = line.sensorBoundAt
     repo.upsert_line_status(line)
     return line.to_dict()
@@ -284,6 +289,7 @@ def create_event(repo, body: dict) -> dict:
         context=body.get("context") or {},
         snapbackZone=_parse_zone(body.get("snapbackZone")),
         alertMessage=body.get("alertMessage"),
+        responseGuidance=body.get("responseGuidance"),
         acknowledged=bool(body.get("acknowledged", False)),
         workflowStatus=body.get("workflowStatus") or records.WORKFLOW_NEW,
         workflowUpdatedAt=now if body.get("workflowStatus") else None,
@@ -322,6 +328,8 @@ def update_event(repo, event_id: str, body: dict) -> dict:
         event.context = body["context"] or {}
     if "alertMessage" in body:
         event.alertMessage = body["alertMessage"]
+    if "responseGuidance" in body:
+        event.responseGuidance = body["responseGuidance"] or None
     if "snapbackZone" in body:
         event.snapbackZone = _parse_zone(body["snapbackZone"])
     if "acknowledged" in body:

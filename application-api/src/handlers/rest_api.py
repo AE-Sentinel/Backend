@@ -36,6 +36,7 @@ from apidocs import view as apidocs_view
 from common import rest
 from common.errors import AppError, ROUTE_NOT_FOUND
 from common.ids import new_request_id
+from models import records
 from repositories.app_repository import get_repository
 from services import command_service, query_service
 
@@ -111,7 +112,11 @@ def _route(event: dict, repo):
     # --- alerts ---
     if seg == ["alerts", "test"] and method == "POST":
         body = rest.parse_body(event)
-        return query_service.send_test_alert(repo, line_id=body.get("lineId"))
+        return query_service.send_test_alert(
+            repo,
+            line_id=body.get("lineId"),
+            risk_level=str(body.get("riskLevel") or records.DANGER).upper(),
+        )
     if seg == ["alerts"] and method == "GET":
         return query_service.list_alerts(repo, _events_limit(event))
     if len(seg) == 2 and seg[0] == "alerts":

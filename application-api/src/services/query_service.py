@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from clients import iot_client, sns_client
+from clients import iot_client
 from common.errors import (
     AppError,
     ALERT_NOT_FOUND,
@@ -16,10 +16,10 @@ from common.errors import (
     SMS_RECIPIENT_NOT_FOUND,
     VESSEL_NOT_FOUND,
 )
-from common.ids import new_alert_id, utcnow_iso
+from common.ids import new_event_id, new_trace_id, utcnow_iso
 from models import contracts, records
-from models.records import AlertRecord
-from services import realtime
+from models.records import EventRecord
+from services import alert_service, guidance_service, realtime, snapback_service
 
 
 def list_lines(repo) -> list[dict]:
@@ -39,7 +39,7 @@ def list_events(
     risk_level: Optional[str] = None,
     limit: int = 50,
 ) -> list[dict]:
-    if risk_level and risk_level not in records.RISK_LEVELS:
+    if risk_level and risk_level not in (*records.RISK_LEVELS, "ABNORMAL"):
         raise AppError("VALIDATION_ERROR", f"invalid riskLevel {risk_level!r}")
     return [e.to_dict() for e in repo.list_events(line_id, risk_level, limit)]
 
@@ -126,9 +126,14 @@ def list_sensors(repo) -> list[dict]:
     for sensor in iot_client.list_piezo_sensors():
         owner = owners.get(sensor["sensorId"].strip().lower())
         bollard = bollards.get(owner.bollardId) if owner and owner.bollardId else None
+        tracked_connectivity = None
+        if owner and owner.lastSeenAt:
+            tracked_connectivity = "CONNECTED" if owner.deviceOnline else "DISCONNECTED"
         result.append(
             {
                 **sensor,
+                "connectivityStatus": tracked_connectivity or sensor["connectivityStatus"],
+                "lastSeenAt": owner.lastSeenAt if owner else None,
                 "assignedLineId": owner.lineId if owner else None,
                 "assignedBollardId": owner.bollardId if owner else None,
                 "assignedBollardLabel": ((bollard.label or bollard.bollardId) if bollard else None),
@@ -140,12 +145,14 @@ def list_sensors(repo) -> list[dict]:
     return result
 
 
-def send_test_alert(repo, line_id: Optional[str] = None) -> dict:
-    """Create a synthetic test alert (POST /v1/alerts/test).
-
-    Publishes to SNS and broadcasts an ``alert.sent`` message without running
-    the ML pipeline, so operators can verify the notification path end-to-end.
-    """
+def send_test_alert(
+    repo,
+    line_id: Optional[str] = None,
+    risk_level: str = records.DANGER,
+) -> dict:
+    """Run a mock CAUTION/DANGER through RAG guidance, WS, email and SMS paths."""
+    if risk_level not in (records.CAUTION, records.DANGER):
+        raise AppError("VALIDATION_ERROR", "test riskLevel must be CAUTION or DANGER")
     lines = repo.list_lines()
     if line_id:
         target = repo.get_line(line_id)
@@ -157,34 +164,74 @@ def send_test_alert(repo, line_id: Optional[str] = None) -> dict:
         raise AppError(LINE_NOT_FOUND, "no lines available for a test alert", 404)
 
     now = utcnow_iso()
-    message = f"[TEST] {target.lineId} 경보 발송 테스트입니다. 실제 대피 상황이 아닙니다."
-    message_id = sns_client.publish(subject=f"[AE-Sentinel][TEST] {target.lineId}", message=message)
-
-    alert = AlertRecord(
-        alertId=new_alert_id(),
-        eventId=f"test-{message_id}",
+    danger = risk_level == records.DANGER
+    risk_score = 0.9215 if danger else 0.5086
+    structural_freq_hz = 30.8 if danger else 23.5
+    event = EventRecord(
+        eventId=new_event_id(),
+        traceId=new_trace_id(),
         lineId=target.lineId,
-        riskLevel=records.DANGER,
-        message=message,
-        channel="TEST",
-        sentAt=now,
-        traceId=f"trc-test-{message_id}",
-        messageId=message_id,
+        siteId=target.siteId,
+        berthId=target.berthId,
+        riskLevel=risk_level,
+        riskScore=risk_score,
+        classProbabilities={
+            records.NORMAL: 0.0,
+            records.CAUTION: 0.0 if danger else 1.0,
+            records.DANGER: 1.0 if danger else 0.0,
+        },
+        modelVersion="mock-alert-v1+piezo-frequency-policy-v1",
+        occurredAt=now,
+        createdAt=now,
+        features={
+            "amplitudeDbAe": 91.99 if danger else 70.94,
+            "freqLowKhz": 25.37 if danger else 22.07,
+            "freqHighKhz": 198.33 if danger else 163.23,
+            "durationMs": 3.55 if danger else 2.23,
+            "hitCount": 26 if danger else 15,
+            "snrDb": 57.6 if danger else 34.48,
+            "signalType": "High amplitude" if danger else "Medium amplitude",
+        },
+        context={
+            "ambientNoiseDb": 40.0,
+            "rainMmh": 0.0,
+            "windMps": 0.0,
+            "craneActive": 0,
+            "sensorKind": "piezo",
+            "structuralFreqHz": structural_freq_hz,
+            "loadRatio": risk_score,
+            "mockEvent": True,
+        },
     )
-    repo.put_alert(alert)
+    if risk_level == records.DANGER:
+        event.snapbackZone = snapback_service.compute_zone(target, 168, event.riskScore)
+    event.responseGuidance = guidance_service.generate(event, target)
+    event.responseGuidance["guidance"]["headline"] = (
+        "[TEST] " + event.responseGuidance["guidance"]["headline"]
+    )[:90]
+    event.alertMessage = event.responseGuidance["guidance"]["headline"]
+    repo.put_event(event)
 
     realtime.push(
         repo,
         contracts.build_ws_message(
-            contracts.WS_ALERT_SENT,
-            alert.traceId,
+            contracts.WS_RISK_DANGER if risk_level == records.DANGER else contracts.WS_RISK_CAUTION,
+            event.traceId,
             {
                 "lineId": target.lineId,
-                "riskLevel": records.DANGER,
-                "riskScore": target.riskScore,
-                "alertMessage": message,
+                "riskLevel": risk_level,
+                "riskScore": event.riskScore,
+                "lastEventId": event.eventId,
+                "occurredAt": now,
+                "snapbackZone": event.snapbackZone.to_dict() if event.snapbackZone else None,
+                "alertMessage": event.alertMessage,
+                "responseGuidance": event.responseGuidance,
             },
             now,
         ),
     )
-    return alert.to_dict()
+    alert = alert_service.dispatch(repo, event, target)
+    return {
+        "event": event.to_dict(),
+        "alert": alert.to_dict() if alert else None,
+    }

@@ -147,11 +147,80 @@ class InMemoryAppRepository:
     def upsert_line_status(self, line: LineStatus) -> None:
         self._lines[line.lineId] = line
 
+    def accept_line_measurement(
+        self,
+        line_id: str,
+        occurred_at: str,
+        received_at: str,
+    ) -> Optional[LineStatus]:
+        """Atomically claim the newest device measurement for a line.
+
+        Lambda invocations may finish out of order. Only a strictly newer
+        device timestamp may advance ``lastMeasurementAt``; callers must skip
+        inference when this returns ``None``.
+        """
+        line = self.get_line(line_id)
+        if line is None:
+            return None
+        if line.lastMeasurementAt and occurred_at <= line.lastMeasurementAt:
+            return None
+        line.deviceOnline = True
+        line.lastSeenAt = received_at
+        line.lastMeasurementAt = occurred_at
+        line.updatedAt = received_at
+        self.upsert_line_status(line)
+        return line
+
+    def apply_line_inference_if_current(
+        self,
+        line_id: str,
+        measurement_at: str,
+        *,
+        risk_level: str,
+        risk_score: float,
+        event_id: str,
+        snapback_zone,
+        updated_at: str,
+    ) -> bool:
+        """Apply a model result only while its measurement is still latest."""
+        line = self.get_line(line_id)
+        if line is None or line.lastMeasurementAt != measurement_at:
+            return False
+        line.riskLevel = risk_level
+        line.riskScore = risk_score
+        line.lastEventId = event_id
+        line.snapbackZone = snapback_zone
+        line.updatedAt = updated_at
+        self.upsert_line_status(line)
+        return True
+
     def get_line(self, line_id: str) -> Optional[LineStatus]:
         return self._lines.get(line_id)
 
     def list_lines(self) -> List[LineStatus]:
         return sorted(self._lines.values(), key=lambda l: l.lineId)
+
+    def get_line_by_sensor_id(self, sensor_id: str) -> Optional[LineStatus]:
+        """Resolve the administrator-owned sensor assignment.
+
+        IoT devices never carry line/site/berth ids.  The current Lines table
+        mapping is authoritative, so reassignment requires no firmware change.
+        DynamoAppRepository inherits this method and dispatches list_lines() to
+        its persisted table implementation.
+        """
+        wanted = (sensor_id or "").strip().lower()
+        if not wanted:
+            return None
+        return next(
+            (
+                line
+                for line in self.list_lines()
+                if line.sensorMode == records.SENSOR_DEVICE
+                and line.sensorId
+                and line.sensorId.strip().lower() == wanted
+            ),
+            None,
+        )
 
     def ensure_line(self, line_id: str, site_id: str, berth_id: str) -> LineStatus:
         line = self._lines.get(line_id)
@@ -220,7 +289,9 @@ class InMemoryAppRepository:
         items = list(self._events.values())
         if line_id:
             items = [e for e in items if e.lineId == line_id]
-        if risk_level:
+        if risk_level == "ABNORMAL":
+            items = [e for e in items if e.riskLevel in (records.CAUTION, records.DANGER)]
+        elif risk_level:
             items = [e for e in items if e.riskLevel == risk_level]
         items.sort(key=lambda e: e.createdAt, reverse=True)
         return items[:limit]
@@ -353,6 +424,19 @@ class DynamoAppRepository(InMemoryAppRepository):
             raise TypeError
         return json.loads(json.dumps(d, default=default))
 
+    @staticmethod
+    def _scan_all(table) -> list[dict]:
+        """Read every DynamoDB scan page before filtering/sorting in memory."""
+        items: list[dict] = []
+        kwargs: dict = {}
+        while True:
+            response = table.scan(**kwargs)
+            items.extend(response.get("Items", []))
+            key = response.get("LastEvaluatedKey")
+            if not key:
+                return items
+            kwargs["ExclusiveStartKey"] = key
+
     def is_duplicate(self, event_id: str) -> bool:
         return self.get_event(event_id) is not None
 
@@ -361,6 +445,86 @@ class DynamoAppRepository(InMemoryAppRepository):
 
     def upsert_line_status(self, line: LineStatus) -> None:
         self._lines_tbl.put_item(Item=self._to_item(line.to_dict()))
+
+    def accept_line_measurement(
+        self,
+        line_id: str,
+        occurred_at: str,
+        received_at: str,
+    ) -> Optional[LineStatus]:
+        """DynamoDB conditional update preventing concurrent value rollback."""
+        from botocore.exceptions import ClientError
+
+        try:
+            response = self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression=(
+                    "SET deviceOnline = :online, lastSeenAt = :received, "
+                    "lastMeasurementAt = :occurred, updatedAt = :received"
+                ),
+                ConditionExpression=(
+                    "attribute_exists(lineId) AND "
+                    "(attribute_not_exists(lastMeasurementAt) OR lastMeasurementAt < :occurred)"
+                ),
+                ExpressionAttributeValues={
+                    ":online": True,
+                    ":received": received_at,
+                    ":occurred": occurred_at,
+                },
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+        return _line_from_dict(self._from_item(response["Attributes"]))
+
+    def apply_line_inference_if_current(
+        self,
+        line_id: str,
+        measurement_at: str,
+        *,
+        risk_level: str,
+        risk_score: float,
+        event_id: str,
+        snapback_zone,
+        updated_at: str,
+    ) -> bool:
+        """Conditionally project inference without overwriting newer input."""
+        from botocore.exceptions import ClientError
+
+        names = {"#riskLevel": "riskLevel"}
+        values = self._to_item(
+            {
+                ":measurement": measurement_at,
+                ":riskLevel": risk_level,
+                ":riskScore": risk_score,
+                ":eventId": event_id,
+                ":updatedAt": updated_at,
+            }
+        )
+        update = (
+            "SET #riskLevel = :riskLevel, riskScore = :riskScore, "
+            "lastEventId = :eventId, updatedAt = :updatedAt"
+        )
+        if snapback_zone is None:
+            update += " REMOVE snapbackZone"
+        else:
+            values[":snapbackZone"] = self._to_item(snapback_zone.to_dict())
+            update += ", snapbackZone = :snapbackZone"
+        try:
+            self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression=update,
+                ConditionExpression="lastMeasurementAt = :measurement",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
 
     def get_line(self, line_id: str) -> Optional[LineStatus]:
         resp = self._lines_tbl.get_item(Key={"lineId": line_id})
@@ -445,11 +609,13 @@ class DynamoAppRepository(InMemoryAppRepository):
         return _event_from_dict(self._from_item(item)) if item else None
 
     def list_events(self, line_id=None, risk_level=None, limit=50) -> List[EventRecord]:
-        items = self._events_tbl.scan().get("Items", [])
+        items = self._scan_all(self._events_tbl)
         events = [_event_from_dict(self._from_item(i)) for i in items]
         if line_id:
             events = [e for e in events if e.lineId == line_id]
-        if risk_level:
+        if risk_level == "ABNORMAL":
+            events = [e for e in events if e.riskLevel in (records.CAUTION, records.DANGER)]
+        elif risk_level:
             events = [e for e in events if e.riskLevel == risk_level]
         events.sort(key=lambda e: e.createdAt, reverse=True)
         return events[:limit]
@@ -616,6 +782,8 @@ def _line_from_dict(d: dict) -> LineStatus:
             if sensor_mode != records.SENSOR_PENDING
             else False
         ),
+        lastSeenAt=d.get("lastSeenAt"),
+        lastMeasurementAt=d.get("lastMeasurementAt"),
         sensorMode=sensor_mode,
         sensorId=d.get("sensorId"),
         sensorBoundAt=d.get("sensorBoundAt"),
@@ -671,6 +839,7 @@ def _event_from_dict(d: dict) -> EventRecord:
         context=d.get("context", {}),
         snapbackZone=_zone_from_dict(d.get("snapbackZone")),
         alertMessage=d.get("alertMessage"),
+        responseGuidance=d.get("responseGuidance"),
         acknowledged=d.get("acknowledged", False),
         acknowledgedAt=d.get("acknowledgedAt"),
         workflowStatus=d.get("workflowStatus", records.WORKFLOW_NEW),

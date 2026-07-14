@@ -18,7 +18,9 @@ step once field baselines are known).
 """
 from __future__ import annotations
 
+import math
 import os
+from datetime import datetime, timezone
 
 from common.ids import new_event_id, new_trace_id, utcnow_iso
 from models.contracts import SCHEMA_VERSION
@@ -26,6 +28,23 @@ from models.contracts import SCHEMA_VERSION
 # Tunable calibration: slack baseline vs. near-MBL critical natural frequency.
 FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "8.0"))
 FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "32.0"))
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _utc_datetime(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("occurredAt must be an ISO 8601 UTC timestamp") from exc
+    if parsed.tzinfo is None:
+        raise ValueError("occurredAt must include a timezone")
+    return parsed.astimezone(timezone.utc)
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -44,6 +63,34 @@ def load_ratio(freq_hz: float) -> float:
     return _clamp((freq_hz ** 2 - lo2) / (hi2 - lo2), 0.0, 1.0)
 
 
+def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> str | None:
+    """Classify idle/noise, delayed and out-of-order device readings.
+
+    The default active floor equals the calibrated slack baseline (8 Hz), so
+    observed 1/4/6 Hz idle artefacts do not create ML events. Device timestamps
+    protect the dashboard from delayed MQTT/offline-queue replays.
+    """
+    context = feature_event["payload"]["context"]
+    freq_hz = float(context["structuralFreqHz"])
+    active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
+    if freq_hz < active_floor:
+        return "BELOW_ACTIVE_FREQUENCY"
+
+    occurred = _utc_datetime(feature_event["occurredAt"])
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    max_age = max(0.0, _env_float("PIEZO_MAX_EVENT_AGE_SECONDS", 30.0))
+    future_skew = max(0.0, _env_float("PIEZO_MAX_FUTURE_SKEW_SECONDS", 5.0))
+    if max_age and (current - occurred).total_seconds() > max_age:
+        return "STALE_READING"
+    if (occurred - current).total_seconds() > future_skew:
+        return "FUTURE_READING"
+
+    previous = getattr(line, "lastMeasurementAt", None)
+    if previous and occurred <= _utc_datetime(previous):
+        return "OUT_OF_ORDER_READING"
+    return None
+
+
 def _signal_type(rho: float) -> str:
     if rho >= 0.66:
         return "High amplitude"
@@ -52,27 +99,46 @@ def _signal_type(rho: float) -> str:
     return "Low amplitude"
 
 
-def to_feature_event(reading: dict) -> dict:
+def resolve_sensor_id(reading: dict) -> str:
+    """Return the IoT Rule topic identity and reject a forged body identity."""
+    if not isinstance(reading, dict):
+        raise ValueError("piezo reading must be a JSON object")
+    source = reading.get("source") or {}
+    if not isinstance(source, dict):
+        raise ValueError("source must be a JSON object")
+    topic_sensor_id = str(reading.get("topicSensorId") or "").strip()
+    source_device_id = str(source.get("deviceId") or "").strip()
+    if topic_sensor_id and source_device_id and topic_sensor_id.lower() != source_device_id.lower():
+        raise ValueError("source.deviceId must match the sensorId in the MQTT topic")
+    sensor_id = topic_sensor_id or source_device_id
+    if not sensor_id:
+        raise ValueError("missing sensor identity (topicSensorId/source.deviceId)")
+    return sensor_id
+
+
+def to_feature_event(reading: dict, line, sensor_id: str | None = None) -> dict:
     """Convert a piezo frequency reading into an ae.feature.detected v2 envelope.
 
-    Expected reading (minimal):
-      { eventId?, traceId?, occurredAt?, source?,
-        payload: { siteId, berthId, lineId, freqHz,
-                   ambientNoiseDb?, rainMmh?, windMps?, craneActive? } }
+    The IoT payload owns only the measurement.  line/site/berth are copied from
+    the backend's current sensor assignment supplied by the handler.
     """
     if not isinstance(reading, dict):
         raise ValueError("piezo reading must be a JSON object")
     payload = reading.get("payload") or {}
-    for key in ("siteId", "berthId", "lineId"):
-        if not payload.get(key):
-            raise ValueError(f"missing payload.{key}")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object")
     freq_hz = payload.get("freqHz", reading.get("freqHz"))
     if freq_hz is None:
         raise ValueError("missing payload.freqHz")
     freq_hz = float(freq_hz)
+    if not math.isfinite(freq_hz) or freq_hz <= 0:
+        raise ValueError("payload.freqHz must be a finite number greater than 0")
+
+    sensor_id = sensor_id or resolve_sensor_id(reading)
 
     rho = load_ratio(freq_hz)
-    now = reading.get("occurredAt") or utcnow_iso()
+    occurred = _utc_datetime(reading.get("occurredAt") or utcnow_iso())
+    now = occurred.strftime("%Y-%m-%dT%H:%M:%S.") + f"{occurred.microsecond // 1000:03d}Z"
 
     # AE feature proxies derived monotonically from the load ratio.
     features = {
@@ -94,7 +160,6 @@ def to_feature_event(reading: dict) -> dict:
         "structuralFreqHz": round(freq_hz, 2),
         "loadRatio": round(rho, 4),
     }
-    src = reading.get("source") or {}
     return {
         "schemaVersion": SCHEMA_VERSION,
         "eventType": "ae.feature.detected",
@@ -105,17 +170,12 @@ def to_feature_event(reading: dict) -> dict:
         "source": {
             "account": "iot",
             "service": "piezo-adapter",
-            "deviceId": (
-                src.get("deviceId")
-                or reading.get("topicSensorId")
-                or payload.get("deviceId")
-                or "piezo"
-            ),
+            "deviceId": sensor_id,
         },
         "payload": {
-            "siteId": payload["siteId"],
-            "berthId": payload["berthId"],
-            "lineId": payload["lineId"],
+            "siteId": line.siteId,
+            "berthId": line.berthId,
+            "lineId": line.lineId,
             "features": features,
             "context": context,
         },

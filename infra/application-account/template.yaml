@@ -22,6 +22,14 @@ Parameters:
     Description: >
       Bedrock model id for alert-text generation. Leave empty to use the Korean
       template sentence.
+  KnowledgeBaseId:
+    Type: String
+    Default: ""
+    Description: Bedrock Knowledge Base id containing approved safety PDFs/documents.
+  GuidanceModelArn:
+    Type: String
+    Default: ""
+    Description: Bedrock model or inference-profile ARN used by RetrieveAndGenerate.
   AlertEmail:
     Type: String
     Default: ""
@@ -38,6 +46,15 @@ Parameters:
     Description: >
       MQTT topic filter for the piezoelectric (frequency-only) sensor. The
       piezo adapter Lambda converts these readings into the AE feature contract.
+  HeartbeatTopicFilter:
+    Type: String
+    Default: "aesentinel/+/heartbeat"
+    Description: MQTT heartbeat topic. Devices publish at least every 30 seconds.
+  SensorHeartbeatTimeoutSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 30
+    Description: Mark a connected sensor offline after this many seconds without activity.
   WebSocketStageName:
     Type: String
     Default: "prod"
@@ -194,6 +211,39 @@ Resources:
       Endpoint: !Ref AlertEmail
 
   # -------------------------------------------------------------------------
+  # Lambda: confirmed risk -> Bedrock Knowledge Base -> response-guidance.v1
+  # This function never persists or dispatches. Backend owns those side effects.
+  # -------------------------------------------------------------------------
+  ResponseGuidanceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-response-guidance"
+      CodeUri: ../../../ml/agent-response-layer/lambda/response_guidance
+      Handler: handler.handler
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
+          MODEL_ARN: !Ref GuidanceModelArn
+          REQUIRE_APPROVED_KB: "true"
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Sid: BedrockKnowledgeBaseRag
+              Effect: Allow
+              Action:
+                - bedrock:Retrieve
+              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*"
+            - Sid: BedrockGeneration
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:GetInferenceProfile
+              Resource: "*"
+
+  # -------------------------------------------------------------------------
   # Lambda: ingestion (IoT Rule -> validate -> inference -> snapback -> alert)
   # -------------------------------------------------------------------------
   IngestFunction:
@@ -202,11 +252,12 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-ingest"
       CodeUri: ../../application-api/src
       Handler: handlers.ingest.handler
-      Timeout: 30
+      Timeout: 60
       MemorySize: 512
       Environment:
         Variables:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+          RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
@@ -220,14 +271,18 @@ Resources:
               Effect: Allow
               Action: sns:Publish
               Resource: !Ref AlertsTopic
+            - Sid: SmsPublishDirect
+              Effect: Allow
+              Action: sns:Publish
+              Resource: "*"
             - Sid: SagemakerInvoke
               Effect: Allow
               Action: sagemaker:InvokeEndpoint
               Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/*"
-            - Sid: BedrockInvoke
+            - Sid: ResponseGuidanceInvoke
               Effect: Allow
-              Action: bedrock:InvokeModel
-              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*"
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt ResponseGuidanceFunction.Arn
             - Sid: WebSocketPush
               Effect: Allow
               Action: execute-api:ManageConnections
@@ -252,11 +307,15 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-ingest-piezo"
       CodeUri: ../../application-api/src
       Handler: handlers.piezo.handler
-      Timeout: 30
+      Timeout: 60
       MemorySize: 512
       Environment:
         Variables:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+          PIEZO_MIN_ACTIVE_HZ: "8.0"
+          PIEZO_MAX_EVENT_AGE_SECONDS: "30"
+          PIEZO_MAX_FUTURE_SKEW_SECONDS: "5"
+          RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
@@ -270,14 +329,18 @@ Resources:
               Effect: Allow
               Action: sns:Publish
               Resource: !Ref AlertsTopic
+            - Sid: SmsPublishDirect
+              Effect: Allow
+              Action: sns:Publish
+              Resource: "*"
             - Sid: SagemakerInvoke
               Effect: Allow
               Action: sagemaker:InvokeEndpoint
               Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/*"
-            - Sid: BedrockInvoke
+            - Sid: ResponseGuidanceInvoke
               Effect: Allow
-              Action: bedrock:InvokeModel
-              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*"
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt ResponseGuidanceFunction.Arn
             - Sid: WebSocketPush
               Effect: Allow
               Action: execute-api:ManageConnections
@@ -292,6 +355,57 @@ Resources:
             Sql: !Sub "SELECT *, topic(2) AS topicSensorId FROM '${PiezoTopicFilter}'"
 
   # -------------------------------------------------------------------------
+  # Lambda: sensor connection state
+  # - AWS IoT lifecycle events update online/offline immediately.
+  # - Device heartbeat and accepted measurements refresh lastSeenAt.
+  # - A one-minute schedule marks stale sensors offline after the timeout.
+  # MQTT clientId MUST equal the AWS IoT Thing/sensorId.
+  # -------------------------------------------------------------------------
+  SensorPresenceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-sensor-presence"
+      CodeUri: ../../application-api/src
+      Handler: handlers.sensor_presence.handler
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          SENSOR_HEARTBEAT_TIMEOUT_SECONDS: !Ref SensorHeartbeatTimeoutSeconds
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - Statement:
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+      Events:
+        IotConnected:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            Sql: "SELECT *, topic(5) AS topicSensorId, 'CONNECTED' AS sensorStatus FROM '$aws/events/presence/connected/+'"
+        IotDisconnected:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            Sql: "SELECT *, topic(5) AS topicSensorId, 'DISCONNECTED' AS sensorStatus FROM '$aws/events/presence/disconnected/+'"
+        IotHeartbeat:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            Sql: !Sub "SELECT *, topic(2) AS topicSensorId, 'HEARTBEAT' AS sensorStatus FROM '${HeartbeatTopicFilter}'"
+        TimeoutSweep:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Description: Mark AE-Sentinel sensors offline when heartbeat is stale.
+            Enabled: true
+            Input: '{"sensorStatus":"TIMEOUT_SWEEP"}'
+
+  # -------------------------------------------------------------------------
   # Lambda: REST API router (all /v1 routes)
   # -------------------------------------------------------------------------
   RestFunction:
@@ -300,10 +414,12 @@ Resources:
       FunctionName: !Sub "${AWS::StackName}-rest"
       CodeUri: ../../application-api/src
       Handler: handlers.rest_api.handler
+      Timeout: 60
       Environment:
         Variables:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
           IOT_SENSOR_DISCOVERY_ENABLED: "true"
+          RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
@@ -317,6 +433,14 @@ Resources:
               Effect: Allow
               Action: sns:Publish
               Resource: !Ref AlertsTopic
+            - Sid: SmsPublishDirect
+              Effect: Allow
+              Action: sns:Publish
+              Resource: "*"
+            - Sid: ResponseGuidanceInvoke
+              Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt ResponseGuidanceFunction.Arn
             - Sid: WebSocketPush
               Effect: Allow
               Action: execute-api:ManageConnections
@@ -550,6 +674,12 @@ Outputs:
     Value: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
   IngestFunctionName:
     Value: !Ref IngestFunction
+  PiezoIngestFunctionName:
+    Value: !Ref PiezoIngestFunction
+  ResponseGuidanceFunctionName:
+    Value: !Ref ResponseGuidanceFunction
+  SensorPresenceFunctionName:
+    Value: !Ref SensorPresenceFunction
   RestFunctionName:
     Value: !Ref RestFunction
   WebSocketFunctionName:
@@ -568,6 +698,8 @@ Outputs:
     Value: !Ref SmsRecipientsTable
   IoTTopicFilter:
     Value: !Ref IoTTopicFilter
+  HeartbeatTopicFilter:
+    Value: !Ref HeartbeatTopicFilter
   UserPoolId:
     Description: Cognito User Pool id
     Value: !Ref UserPool

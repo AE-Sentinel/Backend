@@ -3,9 +3,10 @@
 Given a ValidatedFeatureEvent it:
   1. builds the inference-request.v1 and calls SageMaker,
   2. computes the snap-back zone when the result is DANGER,
-  3. stores the event and updates the line's latest status,
-  4. broadcasts a ws-risk-message.v1 to the dashboard,
-  5. dispatches an SNS evacuation alert when DANGER.
+  3. requests RAG guidance for CAUTION/DANGER,
+  4. stores the event and updates the line's latest status,
+  5. broadcasts a ws-risk-message.v1 to the dashboard,
+  6. dispatches SNS email and opted-in SMS notifications.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from common.ids import new_request_id, utcnow_iso
 from models import contracts, records
 from models.contracts import ValidatedFeatureEvent
 from models.records import EventRecord
-from services import alert_service, realtime, snapback_service, window_features
+from services import alert_service, guidance_service, realtime, snapback_service, window_features
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,10 @@ _WS_TYPE_BY_RISK = {
     records.CAUTION: contracts.WS_RISK_CAUTION,
     records.DANGER: contracts.WS_RISK_DANGER,
 }
+
+PIEZO_NORMAL_MAX_RATIO = 0.33
+PIEZO_CAUTION_MAX_RATIO = 0.66
+PIEZO_POLICY_VERSION = "piezo-frequency-policy-v1"
 
 
 def _ema(values: list[float], alpha: float) -> float:
@@ -48,6 +53,42 @@ def _align_class_probabilities(level: str, probs: dict) -> dict:
     values[level] = top + 1e-3
     total = sum(values.values()) or 1.0
     return {k: round(v / total, 3) for k, v in values.items()}
+
+
+def _apply_piezo_frequency_policy(
+    evt: ValidatedFeatureEvent,
+    prediction: contracts.InferenceResponse,
+) -> contracts.InferenceResponse:
+    """Make the physical piezo frequency band authoritative.
+
+    The field device measures only structural frequency; all AE features sent
+    to the model are derived from that same value. A model/window artefact must
+    therefore never turn a low-frequency normal reading into CAUTION. The ML
+    result remains useful during development, while the final operational
+    severity follows the documented load-ratio bands used by the frontend.
+    """
+    if evt.context.get("sensorKind") != "piezo":
+        return prediction
+    ratio = evt.context.get("loadRatio")
+    if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
+        return prediction
+    ratio = max(0.0, min(1.0, float(ratio)))
+    if ratio >= PIEZO_CAUTION_MAX_RATIO:
+        level = records.DANGER
+    elif ratio >= PIEZO_NORMAL_MAX_RATIO:
+        level = records.CAUTION
+    else:
+        level = records.NORMAL
+    prediction.riskLevel = level
+    prediction.riskScore = round(ratio, 3)
+    prediction.classProbabilities = {
+        records.NORMAL: 1.0 if level == records.NORMAL else 0.0,
+        records.CAUTION: 1.0 if level == records.CAUTION else 0.0,
+        records.DANGER: 1.0 if level == records.DANGER else 0.0,
+    }
+    if PIEZO_POLICY_VERSION not in prediction.modelVersion:
+        prediction.modelVersion = f"{prediction.modelVersion}+{PIEZO_POLICY_VERSION}"
+    return prediction
 
 
 def _apply_temporal_policy(repo, line_id: str, prediction: contracts.InferenceResponse) -> contracts.InferenceResponse:
@@ -143,6 +184,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         request = contracts.build_inference_request(evt, new_request_id(), model_input)
         prediction = contracts.InferenceResponse.from_dict(sagemaker_client.invoke(request))
     prediction = _apply_temporal_policy(repo, evt.lineId, prediction)
+    prediction = _apply_piezo_frequency_policy(evt, prediction)
 
     line = repo.ensure_line(evt.lineId, evt.siteId, evt.berthId)
 
@@ -171,25 +213,79 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         context=evt.context,
         snapbackZone=zone,
     )
+
+    # The Backend owns orchestration. Response Guidance receives the already-confirmed
+    # risk and only returns KB-grounded manager guidance; it never reclassifies
+    # the event or dispatches notifications itself.
+    if prediction.riskLevel in (records.CAUTION, records.DANGER):
+        event.responseGuidance = guidance_service.generate(event, line)
+        event.alertMessage = event.responseGuidance["guidance"]["headline"]
     repo.put_event(event)
 
-    # Update the line's latest status snapshot.
-    line.riskLevel = prediction.riskLevel
-    line.riskScore = prediction.riskScore
-    line.updatedAt = now
-    line.lastEventId = evt.eventId
-    line.snapbackZone = zone
-    line.deviceOnline = True
-    repo.upsert_line_status(line)
+    # Update the latest snapshot without allowing a slow older invocation to
+    # roll back a newer raw reading. DANGER guidance/RAG can take seconds while
+    # subsequent NORMAL readings finish first.
+    is_piezo = evt.context.get("sensorKind") == "piezo"
+    if is_piezo:
+        status_current = repo.apply_line_inference_if_current(
+            evt.lineId,
+            evt.occurredAt,
+            risk_level=prediction.riskLevel,
+            risk_score=prediction.riskScore,
+            event_id=evt.eventId,
+            snapback_zone=zone,
+            updated_at=now,
+        )
+        line = repo.get_line(evt.lineId) or line
+    else:
+        line.riskLevel = prediction.riskLevel
+        line.riskScore = prediction.riskScore
+        line.updatedAt = now
+        line.lastEventId = evt.eventId
+        line.snapbackZone = zone
+        line.deviceOnline = True
+        line.lastSeenAt = now
+        repo.upsert_line_status(line)
+        status_current = True
 
     # Broadcast the risk update to the dashboard.
     ws_data = {
         "lineId": evt.lineId,
         "riskLevel": prediction.riskLevel,
         "riskScore": prediction.riskScore,
+        # ``lastEventId`` lets a connected dashboard move its detail view to
+        # the newly persisted event without waiting for the next REST refresh.
+        "lastEventId": evt.eventId,
+        "occurredAt": evt.occurredAt,
+        # false means the event is valid/history-worthy, but a newer sensor
+        # measurement already owns the line's current status snapshot.
+        "statusCurrent": status_current,
+        "deviceOnline": True,
+        "lastSeenAt": line.lastSeenAt or now,
+        # Explicit null clears a previous DANGER zone when the line recovers.
+        "snapbackZone": zone.to_dict() if zone is not None else None,
     }
-    if zone is not None:
-        ws_data["snapbackZone"] = zone.to_dict()
+    if event.responseGuidance is not None:
+        ws_data["alertMessage"] = event.alertMessage
+        ws_data["responseGuidance"] = event.responseGuidance
+    # Frequency-only piezo devices are the field source used by AE-Sentinel.
+    # Carry the small raw-reading projection on the realtime message so the UI
+    # can render the measurement immediately; the full durable event remains
+    # available from GET /v1/events/{eventId}.
+    sensor_kind = evt.context.get("sensorKind")
+    freq_hz = evt.context.get("structuralFreqHz")
+    if sensor_kind == "piezo" and isinstance(freq_hz, (int, float)):
+        measurement = {
+            "sensorKind": "PIEZO",
+            "eventId": evt.eventId,
+            "freqHz": float(freq_hz),
+        }
+        if line.sensorId:
+            measurement["sensorId"] = line.sensorId
+        load_ratio = evt.context.get("loadRatio")
+        if isinstance(load_ratio, (int, float)):
+            measurement["loadRatio"] = float(load_ratio)
+        ws_data["measurement"] = measurement
     realtime.push(
         repo,
         contracts.build_ws_message(
@@ -201,7 +297,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
     )
 
     alert = None
-    if prediction.riskLevel == records.DANGER:
+    if prediction.riskLevel in (records.CAUTION, records.DANGER):
         alert = alert_service.dispatch(repo, event, line)
 
     return {
@@ -212,5 +308,6 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         "riskScore": prediction.riskScore,
         "modelVersion": prediction.modelVersion,
         "snapbackZone": zone.to_dict() if zone else None,
+        "responseGuidance": event.responseGuidance,
         "alertSent": alert is not None,
     }

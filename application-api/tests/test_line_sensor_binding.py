@@ -135,6 +135,35 @@ class LineSensorBindingTest(unittest.TestCase):
         self.assertEqual("mooring-01", sensor["assignedLineId"])
         self.assertEqual("bollard-01", sensor["assignedBollardId"])
 
+    @patch("services.query_service.iot_client.list_piezo_sensors")
+    def test_inventory_uses_backend_presence_after_first_seen(self, list_sensors) -> None:
+        self.create_line(
+            "mooring-01",
+            sensorMode="DEVICE",
+            sensorId="piezo-01",
+        )
+        line = self.repo.get_line("mooring-01")
+        line.deviceOnline = True
+        line.lastSeenAt = "2026-07-13T09:00:00.000Z"
+        self.repo.upsert_line_status(line)
+        list_sensors.return_value = [
+            {
+                "sensorId": "piezo-01",
+                "thingName": "piezo-01",
+                "displayName": "Piezo 01",
+                "sensorKind": "PIEZO",
+                "source": "AWS_IOT_CORE",
+                "registrationStatus": "REGISTERED",
+                "connectivityStatus": "UNKNOWN",
+                "lastConnectedAt": None,
+            }
+        ]
+
+        sensor = query_service.list_sensors(self.repo)[0]
+
+        self.assertEqual("CONNECTED", sensor["connectivityStatus"])
+        self.assertEqual("2026-07-13T09:00:00.000Z", sensor["lastSeenAt"])
+
     def test_ingestion_accepts_only_the_sensor_bound_to_the_line(self) -> None:
         self.create_line(
             "mooring-01",

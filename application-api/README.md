@@ -14,12 +14,13 @@ IoT에서 올라온 AE feature event를 검증하고, ML 추론을 오케스트�
 IoT ─▶ ingest ─▶ validate(v2) ─▶ 윈도 조립(직전 W개) ─▶ 추론(로컬 XGBoost | SageMaker)
                                     │                     └─ 3개 미만 → warming-up(NORMAL)
                                     └─ 시간축 정책 ─┬─ NORMAL/CAUTION ─▶ 상태 저장 + WS push
-                                                    └─ DANGER ─▶ snapback(물리) ─▶ alert(SNS) ─▶ WS push
+                                                    ├─ CAUTION/DANGER ─▶ Agent ─▶ SNS 이메일/SMS + WS
+                                                    └─ DANGER ─▶ snapback(물리)
 ```
 
 - 검증 성공 이벤트만 내부로 전달하고, `eventId` 기준으로 idempotency를 보장한다.
 - 모델은 개별 이벤트가 아니라 **최근 W개 이벤트 윈도**를 분류한다(warming-up 단락 포함).
-- `DANGER`일 때만 물리 엔진이 반경 · 폴리곤을 계산하고 SNS 경보를 발송한다.
+- `DANGER`일 때만 물리 엔진이 반경·폴리곤을 계산한다. Agent 안내와 알림은 `CAUTION/DANGER`에 발송한다.
 - Bedrock은 좌표를 계산하지 않고 경보 문장만 생성한다(미설정 시 템플릿 문장).
 
 ## 디렉토리

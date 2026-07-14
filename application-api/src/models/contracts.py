@@ -90,6 +90,7 @@ class InferenceResponse:
 
 # --- WebSocket message (ws-risk-message.v1) ----------------------------------
 WS_LINE_STATUS_UPDATED = "line.status.updated"
+WS_SENSOR_READING_RECEIVED = "sensor.reading.received"
 WS_RISK_CAUTION = "risk.caution.detected"
 WS_RISK_DANGER = "risk.danger.detected"
 WS_SNAPBACK_ZONE_UPDATED = "snapback.zone.updated"

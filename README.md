@@ -23,7 +23,8 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
                                    ├─ 시간축 정책(히스테리시스: warn/danger 임계 + EMA + 연속 히트)
                                    ├─ 이벤트 저장 + 라인 최신 상태 갱신
                                    ├─ WS push (line.status.updated | risk.caution | risk.danger)
-                                   └─ DANGER: 스냅백(반경·폴리곤) + 경보(SNS) + WS(alert.sent)
+                                   ├─ CAUTION/DANGER: Agent 안내 + SNS 이메일/SMS + WS(alert.sent)
+                                   └─ DANGER 전용: 스냅백 반경·폴리곤
 ```
 
 모델은 개별 이벤트가 아니라 **한 계류삭의 최근 이벤트 스트림**을 분류한다. 백엔드가
@@ -86,7 +87,7 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
 
 **LineStatus** (응답): `lineId, siteId, berthId, riskLevel(NORMAL|CAUTION|DANGER),
 riskScore(0..1), updatedAt, layout, sensorMode, sensorId?, sensorBoundAt?,
-bollardId?, vesselId?, lastEventId?, snapbackZone?, deviceOnline`
+bollardId?, vesselId?, lastEventId?, snapbackZone?, deviceOnline, lastSeenAt?`
 **생성/수정 body**: `siteId, berthId`(필수) · `lineId?, riskLevel?, riskScore?,
 bollardId?, vesselId?, deviceOnline?, sensorMode?, sensorId?` 등.
 규칙: 센서는 한 계류삭에만 전용 배정(`SENSOR_IN_USE`), 볼라드당 최대 2라인
@@ -124,7 +125,7 @@ workflowUpdatedAt?, workflowNote?, handledBy?`
 
 ## SMS 수신자 (SMS Recipients)
 
-`DANGER` 이벤트 발생 시 기존 SNS topic 발행은 유지하고, 활성화되고 SMS 수신 동의된
+`CAUTION/DANGER` 이벤트 발생 시 기존 SNS topic 이메일 발행을 수행하고, 활성화되고 SMS 수신 동의된
 수신자에게 직접 SMS fan-out 을 수행한다. `siteId`/`berthId` 가 비어 있으면 전체
 대상으로 간주하고, 값이 있으면 이벤트의 site/berth 와 일치할 때만 발송한다.
 
@@ -213,8 +214,12 @@ PENDING→DEVICE(`sensorId` 필수)|VIRTUAL, 이후 재연동 거부(`SENSOR_ALR
 
 백엔드 → 프론트 push 메시지. `type` 종류:
 `line.status.updated`, `risk.caution.detected`, `risk.danger.detected`,
-`snapback.zone.updated`, `alert.sent`, `device.offline`.
-`data`: `{ lineId, riskLevel, riskScore, snapbackZone?, alertMessage? }`.
+`sensor.reading.received`, `snapback.zone.updated`, `alert.sent`, `device.offline`.
+`data`: `{ lineId, riskLevel, riskScore, lastEventId?, occurredAt?, measurement?,
+deviceOnline?, lastSeenAt?, snapbackZone?, alertMessage? }`. 피에조 추론 이벤트의
+`measurement`에는 `sensorKind=PIEZO`, `eventId`, `sensorId`, `freqHz`, `loadRatio`가
+실린다. 원시값은 `sensor.reading.received`로 SageMaker 추론 전에 즉시 전달되고,
+판정 위험도는 추론 완료 후 `risk.*`로 별도 전달된다.
 (스키마: [`ws-risk-message.v1.json`](https://github.com/AWS-PBL-6/docs/blob/main/packages/contracts/schemas/websocket/ws-risk-message.v1.json))
 
 ---
