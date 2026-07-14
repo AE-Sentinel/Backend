@@ -67,6 +67,7 @@ WEBSOCKET_ENDPOINT = _get("WEBSOCKET_ENDPOINT")  # https://xxxx.execute-api.../s
 
 # --- GenAI (Bedrock) ---------------------------------------------------------
 BEDROCK_MODEL_ID = _get("BEDROCK_MODEL_ID")
+RESPONSE_GUIDANCE_FUNCTION_NAME = _get("RESPONSE_GUIDANCE_FUNCTION_NAME")
 
 AWS_REGION = _get("AWS_REGION") or _get("AWS_DEFAULT_REGION") or "ap-northeast-2"
 
@@ -90,6 +91,10 @@ def use_sns() -> bool:
 
 def use_bedrock() -> bool:
     return bool(BEDROCK_MODEL_ID)
+
+
+def use_response_guidance() -> bool:
+    return bool(RESPONSE_GUIDANCE_FUNCTION_NAME)
 
 
 def use_websocket() -> bool:

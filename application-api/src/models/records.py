@@ -116,6 +116,8 @@ class LineStatus:
     lastEventId: Optional[str] = None
     snapbackZone: Optional[SnapbackZone] = None
     deviceOnline: bool = False
+    lastSeenAt: Optional[str] = None  # last lifecycle/heartbeat/measurement receipt
+    lastMeasurementAt: Optional[str] = None  # device timestamp of last accepted non-idle value
     sensorMode: str = SENSOR_PENDING
     sensorId: Optional[str] = None  # AWS IoT Thing id attached to this line
     sensorBoundAt: Optional[str] = None
@@ -139,6 +141,8 @@ class LineStatus:
                 "lastEventId": self.lastEventId,
                 "snapbackZone": self.snapbackZone.to_dict() if self.snapbackZone else None,
                 "deviceOnline": self.deviceOnline,
+                "lastSeenAt": self.lastSeenAt,
+                "lastMeasurementAt": self.lastMeasurementAt,
                 "sensorMode": self.sensorMode,
                 "sensorId": self.sensorId,
                 "sensorBoundAt": self.sensorBoundAt,
@@ -165,6 +169,7 @@ class EventRecord:
     context: dict = field(default_factory=dict)
     snapbackZone: Optional[SnapbackZone] = None
     alertMessage: Optional[str] = None
+    responseGuidance: Optional[dict] = None
     acknowledged: bool = False
     acknowledgedAt: Optional[str] = None
     workflowStatus: str = WORKFLOW_NEW
@@ -190,6 +195,7 @@ class EventRecord:
                 "context": self.context,
                 "snapbackZone": self.snapbackZone.to_dict() if self.snapbackZone else None,
                 "alertMessage": self.alertMessage,
+                "responseGuidance": self.responseGuidance,
                 "acknowledged": self.acknowledged,
                 "acknowledgedAt": self.acknowledgedAt,
                 "workflowStatus": self.workflowStatus,
@@ -207,7 +213,7 @@ class AlertRecord:
     lineId: str
     riskLevel: str
     message: str
-    channel: str  # SNS | TEST
+    channel: str  # SNS_EMAIL+SMS | TEST
     sentAt: str
     traceId: str
     messageId: Optional[str] = None
