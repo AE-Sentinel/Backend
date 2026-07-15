@@ -312,7 +312,7 @@ Resources:
       Environment:
         Variables:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
-          PIEZO_MIN_ACTIVE_HZ: "8.0"
+          PIEZO_MIN_ACTIVE_HZ: "1.0"
           PIEZO_MAX_EVENT_AGE_SECONDS: "30"
           PIEZO_MAX_FUTURE_SKEW_SECONDS: "5"
           RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction

@@ -26,8 +26,11 @@ from common.ids import new_event_id, new_trace_id, utcnow_iso
 from models.contracts import SCHEMA_VERSION
 
 # Tunable calibration: slack baseline vs. near-MBL critical natural frequency.
-FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "8.0"))
-FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "32.0"))
+# Demo calibration (2026-07-15): 1 Hz slack → 6 Hz critical, so the ESP32's
+# integer readings map 1–2 NORMAL / 3–5 CAUTION / 6+ DANGER (see
+# inference_service piezo frequency policy).
+FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "1.0"))
+FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "6.0"))
 
 # ignore_reason codes. BELOW_ACTIVE_FREQUENCY is the only telemetry-grade one:
 # the value is a real current measurement (idle/slack band) and may be shown
@@ -77,8 +80,8 @@ def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> 
     Time validity is checked first: a reading must be current and in order
     before it can count as telemetry at all. Only then is the active floor
     applied — BELOW_ACTIVE_FREQUENCY readings (default floor = calibrated
-    slack baseline 8 Hz) are published as live telemetry by the handler but
-    never create ML events, so 1/4/6 Hz idle artefacts cannot spam the model.
+    slack baseline, 1 Hz) are published as live telemetry by the handler but
+    never create ML events, so sub-1 Hz idle artefacts cannot spam the model.
     """
     context = feature_event["payload"]["context"]
     freq_hz = float(context["structuralFreqHz"])

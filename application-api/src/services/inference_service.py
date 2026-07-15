@@ -11,6 +11,7 @@ Given a ValidatedFeatureEvent it:
 from __future__ import annotations
 
 import logging
+import os
 
 from clients import sagemaker_client
 from common.ids import new_request_id, utcnow_iso
@@ -27,9 +28,12 @@ _WS_TYPE_BY_RISK = {
     records.DANGER: contracts.WS_RISK_DANGER,
 }
 
-PIEZO_NORMAL_MAX_RATIO = 0.33
-PIEZO_CAUTION_MAX_RATIO = 0.66
-PIEZO_POLICY_VERSION = "piezo-frequency-policy-v1"
+# Piezo severity comes straight from the measured frequency band so integer
+# device readings map deterministically: <3 Hz NORMAL, 3–5 Hz CAUTION,
+# ≥6 Hz DANGER (demo calibration, env-tunable per deployment).
+PIEZO_NORMAL_MAX_HZ = float(os.getenv("PIEZO_NORMAL_MAX_HZ", "3.0"))
+PIEZO_CAUTION_MAX_HZ = float(os.getenv("PIEZO_CAUTION_MAX_HZ", "6.0"))
+PIEZO_POLICY_VERSION = "piezo-frequency-policy-v2"
 
 
 def _ema(values: list[float], alpha: float) -> float:
@@ -65,17 +69,20 @@ def _apply_piezo_frequency_policy(
     to the model are derived from that same value. A model/window artefact must
     therefore never turn a low-frequency normal reading into CAUTION. The ML
     result remains useful during development, while the final operational
-    severity follows the documented load-ratio bands used by the frontend.
+    severity follows the documented frequency bands used by the frontend.
     """
     if evt.context.get("sensorKind") != "piezo":
         return prediction
+    freq_hz = evt.context.get("structuralFreqHz")
+    if not isinstance(freq_hz, (int, float)) or isinstance(freq_hz, bool):
+        return prediction
     ratio = evt.context.get("loadRatio")
     if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
-        return prediction
+        ratio = 0.0
     ratio = max(0.0, min(1.0, float(ratio)))
-    if ratio >= PIEZO_CAUTION_MAX_RATIO:
+    if float(freq_hz) >= PIEZO_CAUTION_MAX_HZ:
         level = records.DANGER
-    elif ratio >= PIEZO_NORMAL_MAX_RATIO:
+    elif float(freq_hz) >= PIEZO_NORMAL_MAX_HZ:
         level = records.CAUTION
     else:
         level = records.NORMAL

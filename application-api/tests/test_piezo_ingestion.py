@@ -98,7 +98,7 @@ class PiezoIngestionTest(unittest.TestCase):
     def test_idle_frequency_publishes_telemetry_without_inference(self, get_repository, push, run) -> None:
         get_repository.return_value = self.repo
         reading = raw_reading(event_id="evt-idle")
-        reading["payload"]["freqHz"] = 6.0
+        reading["payload"]["freqHz"] = 0.5
 
         result = piezo.handler(reading)
 
@@ -109,7 +109,7 @@ class PiezoIngestionTest(unittest.TestCase):
         # The raw idle reading still reaches the dashboard in realtime.
         message = push.call_args.args[1]
         self.assertEqual("sensor.reading.received", message["type"])
-        self.assertEqual(6.0, message["data"]["measurement"]["freqHz"])
+        self.assertEqual(0.5, message["data"]["measurement"]["freqHz"])
         line = self.repo.get_line("mooring-01")
         self.assertTrue(line.deviceOnline)
         self.assertEqual("2026-07-13T09:00:00.000Z", line.lastMeasurementAt)
@@ -121,12 +121,12 @@ class PiezoIngestionTest(unittest.TestCase):
     def test_out_of_order_idle_frequency_is_ignored(self, get_repository, push, run) -> None:
         get_repository.return_value = self.repo
         newer = raw_reading(event_id="evt-newer")
-        newer["payload"]["freqHz"] = 6.5
+        newer["payload"]["freqHz"] = 0.8
         self.assertEqual("TELEMETRY_ONLY", piezo.handler(newer)["status"])
         push.reset_mock()
 
         older = raw_reading(event_id="evt-older")
-        older["payload"]["freqHz"] = 6.0
+        older["payload"]["freqHz"] = 0.5
         older["occurredAt"] = "2026-07-13T08:59:59.000Z"
 
         result = piezo.handler(older)
@@ -178,7 +178,7 @@ class PiezoIngestionTest(unittest.TestCase):
     @patch("services.inference_service.alert_service.dispatch", return_value=None)
     def test_realtime_message_carries_new_event_and_raw_piezo_reading(self, dispatch, push) -> None:
         reading = raw_reading()
-        reading["payload"]["freqHz"] = 10.0
+        reading["payload"]["freqHz"] = 2.0
         line = self.repo.get_line_by_sensor_id("piezo-01")
         feature_event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
         validated = validation_service.validate_feature_event(feature_event, self.repo)
@@ -194,8 +194,8 @@ class PiezoIngestionTest(unittest.TestCase):
                 "sensorKind": "PIEZO",
                 "eventId": "evt-piezo-1",
                 "sensorId": "piezo-01",
-                "freqHz": 10.0,
-                "loadRatio": 0.0375,
+                "freqHz": 2.0,
+                "loadRatio": 0.0857,
             },
             message["data"]["measurement"],
         )
@@ -249,7 +249,27 @@ class PiezoIngestionTest(unittest.TestCase):
         self.assertEqual("NORMAL", result.riskLevel)
         self.assertEqual(0.0, result.riskScore)
         self.assertEqual(1.0, result.classProbabilities["NORMAL"])
-        self.assertIn("piezo-frequency-policy-v1", result.modelVersion)
+        self.assertIn("piezo-frequency-policy-v2", result.modelVersion)
+
+    def test_frequency_bands_map_to_demo_severity(self) -> None:
+        line = self.repo.get_line("mooring-01")
+        for freq_hz, expected in ((1.0, "NORMAL"), (2.0, "NORMAL"), (3.0, "CAUTION"),
+                                  (5.0, "CAUTION"), (6.0, "DANGER"), (9.0, "DANGER")):
+            prediction = contracts.InferenceResponse(
+                riskLevel="NORMAL",
+                riskScore=0.1,
+                classProbabilities={"NORMAL": 1.0, "CAUTION": 0.0, "DANGER": 0.0},
+                modelVersion="ae-port-window-xgb-v1",
+                inferenceMs=10,
+            )
+            reading = raw_reading(event_id=f"evt-band-{freq_hz}")
+            reading["payload"]["freqHz"] = freq_hz
+            event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
+            validated = validation_service.validate_feature_event(event, self.repo)
+
+            result = inference_service._apply_piezo_frequency_policy(validated, prediction)
+
+            self.assertEqual(expected, result.riskLevel, f"freqHz={freq_hz}")
 
 
 if __name__ == "__main__":
