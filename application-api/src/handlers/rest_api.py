@@ -15,6 +15,7 @@ A single router Lambda serving all ``/v1`` routes plus self-hosted API docs.
              POST             /v1/alerts/test
     SMS      GET/POST          /v1/sms-recipients
              GET/PUT/DELETE    /v1/sms-recipients/{recipientId}
+    Settings GET/PUT           /v1/settings/piezo-bands
     Vessels  GET/POST         /v1/vessels
              GET/PUT/DELETE   /v1/vessels/{vesselId}
              POST             /v1/vessels/{vesselId}/berthing   (접안: 라인 자동 귀속)
@@ -125,6 +126,13 @@ def _route(event: dict, repo):
             return query_service.get_alert(repo, alert_id)
         if method == "DELETE":
             return command_service.delete_alert(repo, alert_id)
+
+    # --- operator settings ---
+    if seg == ["settings", "piezo-bands"]:
+        if method == "GET":
+            return query_service.get_piezo_bands(repo)
+        if method == "PUT":
+            return command_service.update_piezo_bands(repo, rest.parse_body(event))
 
     # --- SMS recipients ---
     if seg == ["sms-recipients"]:

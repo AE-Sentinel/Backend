@@ -122,6 +122,7 @@ class InMemoryAppRepository:
         self._events: dict[str, EventRecord] = {}
         self._alerts: dict[str, AlertRecord] = {}
         self._sms_recipients: dict[str, SmsRecipientRecord] = {}
+        self._settings: dict[str, dict] = {}
         self._connections: set[str] = set()
         self._seen_events: set[str] = set()
         self._vessels: dict[str, VesselRecord] = {}
@@ -182,10 +183,20 @@ class InMemoryAppRepository:
         snapback_zone,
         updated_at: str,
     ) -> bool:
-        """Apply a model result only while its measurement is still latest."""
+        """Apply a model result unless a newer measurement's result owns the status.
+
+        Status advances monotonically by measurement time. Under a continuous
+        stream (readings every 1-2s, inference 1.5s+) a result usually lands
+        after newer raw readings arrived; it must still update the status —
+        only a result OLDER than the one currently shown may be dropped.
+        """
         line = self.get_line(line_id)
-        if line is None or line.lastMeasurementAt != measurement_at:
+        if line is None:
             return False
+        prev = line.statusMeasurementAt
+        if prev is not None and measurement_at <= prev:
+            return False
+        line.statusMeasurementAt = measurement_at
         line.riskLevel = risk_level
         line.riskScore = risk_score
         line.lastEventId = event_id
@@ -193,6 +204,25 @@ class InMemoryAppRepository:
         line.updatedAt = updated_at
         self.upsert_line_status(line)
         return True
+
+    def apply_line_idle_status(
+        self, line_id: str, measurement_at: str, updated_at: str
+    ) -> Optional[str]:
+        """Idle-band reading: monotonically return the shown status to NORMAL."""
+        line = self.get_line(line_id)
+        if line is None:
+            return None
+        prev = line.statusMeasurementAt
+        if prev is not None and measurement_at <= prev:
+            return None
+        previous_level = line.riskLevel
+        line.statusMeasurementAt = measurement_at
+        line.riskLevel = records.NORMAL
+        line.riskScore = 0.0
+        line.snapbackZone = None
+        line.updatedAt = updated_at
+        self.upsert_line_status(line)
+        return previous_level
 
     def get_line(self, line_id: str) -> Optional[LineStatus]:
         return self._lines.get(line_id)
@@ -326,6 +356,14 @@ class InMemoryAppRepository:
     def delete_alert(self, alert_id: str) -> bool:
         return self._alerts.pop(alert_id, None) is not None
 
+    # --- operator settings ---
+    def get_setting(self, setting_id: str) -> Optional[dict]:
+        value = self._settings.get(setting_id)
+        return dict(value) if value is not None else None
+
+    def put_setting(self, setting_id: str, value: dict) -> None:
+        self._settings[setting_id] = dict(value)
+
     # --- SMS recipients ---
     def put_sms_recipient(self, recipient: SmsRecipientRecord) -> None:
         self._sms_recipients[recipient.recipientId] = recipient
@@ -401,6 +439,9 @@ class DynamoAppRepository(InMemoryAppRepository):
         self._bollards_tbl = ddb.Table(config.BOLLARDS_TABLE) if config.BOLLARDS_TABLE else None
         self._sms_recipients_tbl = (
             ddb.Table(config.SMS_RECIPIENTS_TABLE) if config.SMS_RECIPIENTS_TABLE else None
+        )
+        self._settings_tbl = (
+            ddb.Table(config.SETTINGS_TABLE) if config.SETTINGS_TABLE else None
         )
         self._connections_tbl = (
             ddb.Table(config.CONNECTIONS_TABLE) if config.CONNECTIONS_TABLE else None
@@ -490,7 +531,7 @@ class DynamoAppRepository(InMemoryAppRepository):
         snapback_zone,
         updated_at: str,
     ) -> bool:
-        """Conditionally project inference without overwriting newer input."""
+        """Project inference monotonically: never roll back to an older measurement."""
         from botocore.exceptions import ClientError
 
         names = {"#riskLevel": "riskLevel"}
@@ -505,7 +546,8 @@ class DynamoAppRepository(InMemoryAppRepository):
         )
         update = (
             "SET #riskLevel = :riskLevel, riskScore = :riskScore, "
-            "lastEventId = :eventId, updatedAt = :updatedAt"
+            "lastEventId = :eventId, updatedAt = :updatedAt, "
+            "statusMeasurementAt = :measurement"
         )
         if snapback_zone is None:
             update += " REMOVE snapbackZone"
@@ -516,7 +558,10 @@ class DynamoAppRepository(InMemoryAppRepository):
             self._lines_tbl.update_item(
                 Key={"lineId": line_id},
                 UpdateExpression=update,
-                ConditionExpression="lastMeasurementAt = :measurement",
+                ConditionExpression=(
+                    "attribute_not_exists(statusMeasurementAt) "
+                    "OR statusMeasurementAt < :measurement"
+                ),
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
             )
@@ -525,6 +570,47 @@ class DynamoAppRepository(InMemoryAppRepository):
                 return False
             raise
         return True
+
+    def apply_line_idle_status(
+        self, line_id: str, measurement_at: str, updated_at: str
+    ) -> Optional[str]:
+        """Idle-band reading: monotonically return the shown status to NORMAL.
+
+        Returns the previous riskLevel when applied, ``None`` when a newer
+        measurement already owns the status.
+        """
+        from botocore.exceptions import ClientError
+
+        values = self._to_item(
+            {
+                ":measurement": measurement_at,
+                ":riskLevel": records.NORMAL,
+                ":riskScore": 0.0,
+                ":updatedAt": updated_at,
+            }
+        )
+        try:
+            resp = self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression=(
+                    "SET #riskLevel = :riskLevel, riskScore = :riskScore, "
+                    "updatedAt = :updatedAt, statusMeasurementAt = :measurement "
+                    "REMOVE snapbackZone"
+                ),
+                ConditionExpression=(
+                    "attribute_not_exists(statusMeasurementAt) "
+                    "OR statusMeasurementAt < :measurement"
+                ),
+                ExpressionAttributeNames={"#riskLevel": "riskLevel"},
+                ExpressionAttributeValues=values,
+                ReturnValues="UPDATED_OLD",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+        old = self._from_item(resp.get("Attributes") or {})
+        return str(old.get("riskLevel") or records.NORMAL)
 
     def get_line(self, line_id: str) -> Optional[LineStatus]:
         resp = self._lines_tbl.get_item(Key={"lineId": line_id})
@@ -671,6 +757,21 @@ class DynamoAppRepository(InMemoryAppRepository):
         return existed
 
     # --- SMS recipients ---
+    def get_setting(self, setting_id: str) -> Optional[dict]:
+        if self._settings_tbl is None:
+            return None
+        resp = self._settings_tbl.get_item(Key={"settingId": setting_id})
+        item = resp.get("Item")
+        if not item:
+            return None
+        value = self._from_item(item)
+        value.pop("settingId", None)
+        return value
+
+    def put_setting(self, setting_id: str, value: dict) -> None:
+        if self._settings_tbl is not None:
+            self._settings_tbl.put_item(Item=self._to_item({"settingId": setting_id, **value}))
+
     def put_sms_recipient(self, recipient: SmsRecipientRecord) -> None:
         if self._sms_recipients_tbl is not None:
             self._sms_recipients_tbl.put_item(Item=self._to_item(recipient.to_dict()))
@@ -784,6 +885,7 @@ def _line_from_dict(d: dict) -> LineStatus:
         ),
         lastSeenAt=d.get("lastSeenAt"),
         lastMeasurementAt=d.get("lastMeasurementAt"),
+        statusMeasurementAt=d.get("statusMeasurementAt"),
         sensorMode=sensor_mode,
         sensorId=d.get("sensorId"),
         sensorBoundAt=d.get("sensorBoundAt"),

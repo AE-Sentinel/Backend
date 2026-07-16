@@ -19,7 +19,7 @@ from common.errors import (
 from common.ids import new_event_id, new_trace_id, utcnow_iso
 from models import contracts, records
 from models.records import EventRecord
-from services import alert_service, guidance_service, realtime, snapback_service
+from services import alert_service, guidance_service, piezo_adapter, realtime, snapback_service
 
 
 def list_lines(repo) -> list[dict]:
@@ -70,6 +70,14 @@ def get_alert(repo, alert_id: str) -> dict:
     if alert is None:
         raise AppError(ALERT_NOT_FOUND, f"alertId {alert_id} was not found", 404)
     return alert.to_dict()
+
+
+def get_piezo_bands(repo) -> dict:
+    """Effective severity bands (operator override or env defaults)."""
+    bands = piezo_adapter.band_settings(repo)
+    stored = repo.get_setting(piezo_adapter.BAND_SETTING_ID) or {}
+    bands["updatedAt"] = stored.get("updatedAt")
+    return bands
 
 
 def list_sms_recipients(repo) -> list[dict]:

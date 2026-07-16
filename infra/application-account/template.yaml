@@ -101,6 +101,7 @@ Globals:
         VESSELS_TABLE: !Ref VesselsTable
         BOLLARDS_TABLE: !Ref BollardsTable
         SMS_RECIPIENTS_TABLE: !Ref SmsRecipientsTable
+        SETTINGS_TABLE: !Ref SettingsTable
         SNS_TOPIC_ARN: !Ref AlertsTopic
         SAGEMAKER_ENDPOINT: !Ref SageMakerEndpointName
         BEDROCK_MODEL_ID: !Ref BedrockModelId
@@ -179,6 +180,18 @@ Resources:
           AttributeType: S
       KeySchema:
         - AttributeName: bollardId
+          KeyType: HASH
+
+  SettingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-settings"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: settingId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: settingId
           KeyType: HASH
 
   SmsRecipientsTable:
@@ -266,6 +279,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SettingsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -324,6 +338,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SettingsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow
@@ -428,6 +443,7 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref SmsRecipientsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SettingsTable }
         - Statement:
             - Sid: SnsPublish
               Effect: Allow

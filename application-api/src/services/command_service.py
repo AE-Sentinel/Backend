@@ -5,6 +5,7 @@ only and do NOT run the ML pipeline (use the ingestion path for real inference).
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from common.errors import (
@@ -438,6 +439,40 @@ def update_sms_recipient(repo, recipient_id: str, body: dict) -> dict:
     recipient.updatedAt = utcnow_iso()
     repo.put_sms_recipient(recipient)
     return recipient.to_dict()
+
+
+def update_piezo_bands(repo, body: dict) -> dict:
+    """Persist operator-tuned severity bands (applies to new readings at once).
+
+    Bands: f < minActiveHz → idle telemetry; < normalMaxHz → NORMAL;
+    < cautionMaxHz → CAUTION; otherwise DANGER.
+    """
+    from services import piezo_adapter, query_service
+
+    if not isinstance(body, dict):
+        raise AppError(VALIDATION_ERROR, "body must be a JSON object")
+    current = piezo_adapter.band_settings(repo)
+    proposed = dict(current)
+    for key in piezo_adapter.BAND_KEYS:
+        if key not in body:
+            continue
+        value = body[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise AppError(VALIDATION_ERROR, f"{key} must be a number")
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            raise AppError(VALIDATION_ERROR, f"{key} must be a finite number of at least 0")
+        proposed[key] = value
+    if not (proposed["minActiveHz"] <= proposed["normalMaxHz"] <= proposed["cautionMaxHz"]):
+        raise AppError(
+            VALIDATION_ERROR,
+            "bands must satisfy minActiveHz <= normalMaxHz <= cautionMaxHz",
+        )
+    if proposed["cautionMaxHz"] <= 0:
+        raise AppError(VALIDATION_ERROR, "cautionMaxHz must be greater than 0")
+    proposed["updatedAt"] = utcnow_iso()
+    repo.put_setting(piezo_adapter.BAND_SETTING_ID, proposed)
+    return query_service.get_piezo_bands(repo)
 
 
 def delete_sms_recipient(repo, recipient_id: str) -> dict:

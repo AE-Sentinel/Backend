@@ -32,6 +32,39 @@ from models.contracts import SCHEMA_VERSION
 FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "1.0"))
 FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "6.0"))
 
+# Operator-tunable severity bands, persisted via the settings API. Stored
+# values override the env defaults at runtime without a redeploy.
+BAND_SETTING_ID = "piezo-bands"
+BAND_KEYS = ("minActiveHz", "normalMaxHz", "cautionMaxHz")
+
+
+def band_settings(repo=None) -> dict:
+    """Effective frequency bands: stored operator settings over env defaults.
+
+    Bands: f < minActiveHz → idle telemetry; < normalMaxHz → NORMAL;
+    < cautionMaxHz → CAUTION; otherwise DANGER.
+    """
+    defaults = {
+        "minActiveHz": max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ)),
+        "normalMaxHz": _env_float("PIEZO_NORMAL_MAX_HZ", 3.0),
+        "cautionMaxHz": _env_float("PIEZO_CAUTION_MAX_HZ", 6.0),
+    }
+    if repo is None:
+        return defaults
+    try:
+        stored = repo.get_setting(BAND_SETTING_ID) or {}
+    except Exception:  # noqa: BLE001 - settings must never break ingestion
+        return defaults
+    effective = dict(defaults)
+    for key in BAND_KEYS:
+        value = stored.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = float(value)
+            if math.isfinite(value) and value >= 0:
+                effective[key] = value
+    return effective
+
+
 # ignore_reason codes. BELOW_ACTIVE_FREQUENCY is the only telemetry-grade one:
 # the value is a real current measurement (idle/slack band) and may be shown
 # live on the dashboard — it just must not produce an ML event.
@@ -74,7 +107,13 @@ def load_ratio(freq_hz: float) -> float:
     return _clamp((freq_hz ** 2 - lo2) / (hi2 - lo2), 0.0, 1.0)
 
 
-def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> str | None:
+def ignore_reason(
+    feature_event: dict,
+    line,
+    *,
+    now: datetime | None = None,
+    active_floor: float | None = None,
+) -> str | None:
     """Classify delayed, out-of-order and idle-band device readings.
 
     Time validity is checked first: a reading must be current and in order
@@ -99,7 +138,8 @@ def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> 
     if previous and occurred <= _utc_datetime(previous):
         return OUT_OF_ORDER_READING
 
-    active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
+    if active_floor is None:
+        active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
     if freq_hz < active_floor:
         return BELOW_ACTIVE_FREQUENCY
     return None
@@ -145,8 +185,10 @@ def to_feature_event(reading: dict, line, sensor_id: str | None = None) -> dict:
     if freq_hz is None:
         raise ValueError("missing payload.freqHz")
     freq_hz = float(freq_hz)
-    if not math.isfinite(freq_hz) or freq_hz <= 0:
-        raise ValueError("payload.freqHz must be a finite number greater than 0")
+    # 0 Hz is a valid idle reading (device alive, line at rest): it flows as
+    # realtime telemetry via the sub-floor band and never creates an ML event.
+    if not math.isfinite(freq_hz) or freq_hz < 0:
+        raise ValueError("payload.freqHz must be a finite number of at least 0")
 
     sensor_id = sensor_id or resolve_sensor_id(reading)
 

@@ -11,14 +11,21 @@ Given a ValidatedFeatureEvent it:
 from __future__ import annotations
 
 import logging
-import os
+import math
 
 from clients import sagemaker_client
 from common.ids import new_request_id, utcnow_iso
 from models import contracts, records
 from models.contracts import ValidatedFeatureEvent
 from models.records import EventRecord
-from services import alert_service, guidance_service, realtime, snapback_service, window_features
+from services import (
+    alert_service,
+    guidance_service,
+    piezo_adapter,
+    realtime,
+    snapback_service,
+    window_features,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,11 +36,33 @@ _WS_TYPE_BY_RISK = {
 }
 
 # Piezo severity comes straight from the measured frequency band so integer
-# device readings map deterministically: <3 Hz NORMAL, 3–5 Hz CAUTION,
-# ≥6 Hz DANGER (demo calibration, env-tunable per deployment).
-PIEZO_NORMAL_MAX_HZ = float(os.getenv("PIEZO_NORMAL_MAX_HZ", "3.0"))
-PIEZO_CAUTION_MAX_HZ = float(os.getenv("PIEZO_CAUTION_MAX_HZ", "6.0"))
-PIEZO_POLICY_VERSION = "piezo-frequency-policy-v2"
+# device readings map deterministically (defaults: <3 Hz NORMAL, 3–5 Hz
+# CAUTION, ≥6 Hz DANGER). Operators may retune the cuts at runtime via the
+# settings API (piezo_adapter.band_settings).
+PIEZO_POLICY_VERSION = "piezo-frequency-policy-v3"
+
+
+def _piezo_band_probabilities(freq_hz: float, bands: dict) -> dict:
+    """Physics-grounded soft class probabilities from band proximity.
+
+    The deterministic cuts stay authoritative for the level, but a logistic
+    transition (width 0.35 Hz) around each operator cut expresses how close
+    the measurement is to a boundary — 3.0 Hz reads ≈50/50 NORMAL/CAUTION
+    instead of a meaningless flat 100%/0%/0%.
+    """
+    width = 0.35
+
+    def _above(cut: float) -> float:
+        x = max(-60.0, min(60.0, (freq_hz - cut) / width))
+        return 1.0 / (1.0 + math.exp(-x))
+
+    above_normal = _above(bands["normalMaxHz"])
+    above_caution = _above(bands["cautionMaxHz"])
+    return {
+        records.NORMAL: 1.0 - above_normal,
+        records.CAUTION: max(0.0, above_normal - above_caution),
+        records.DANGER: above_caution,
+    }
 
 
 def _ema(values: list[float], alpha: float) -> float:
@@ -62,6 +91,7 @@ def _align_class_probabilities(level: str, probs: dict) -> dict:
 def _apply_piezo_frequency_policy(
     evt: ValidatedFeatureEvent,
     prediction: contracts.InferenceResponse,
+    repo=None,
 ) -> contracts.InferenceResponse:
     """Make the physical piezo frequency band authoritative.
 
@@ -80,19 +110,18 @@ def _apply_piezo_frequency_policy(
     if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
         ratio = 0.0
     ratio = max(0.0, min(1.0, float(ratio)))
-    if float(freq_hz) >= PIEZO_CAUTION_MAX_HZ:
+    bands = piezo_adapter.band_settings(repo)
+    if float(freq_hz) >= bands["cautionMaxHz"]:
         level = records.DANGER
-    elif float(freq_hz) >= PIEZO_NORMAL_MAX_HZ:
+    elif float(freq_hz) >= bands["normalMaxHz"]:
         level = records.CAUTION
     else:
         level = records.NORMAL
     prediction.riskLevel = level
     prediction.riskScore = round(ratio, 3)
-    prediction.classProbabilities = {
-        records.NORMAL: 1.0 if level == records.NORMAL else 0.0,
-        records.CAUTION: 1.0 if level == records.CAUTION else 0.0,
-        records.DANGER: 1.0 if level == records.DANGER else 0.0,
-    }
+    prediction.classProbabilities = _align_class_probabilities(
+        level, _piezo_band_probabilities(float(freq_hz), bands)
+    )
     if PIEZO_POLICY_VERSION not in prediction.modelVersion:
         prediction.modelVersion = f"{prediction.modelVersion}+{PIEZO_POLICY_VERSION}"
     return prediction
@@ -191,7 +220,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         request = contracts.build_inference_request(evt, new_request_id(), model_input)
         prediction = contracts.InferenceResponse.from_dict(sagemaker_client.invoke(request))
     prediction = _apply_temporal_policy(repo, evt.lineId, prediction)
-    prediction = _apply_piezo_frequency_policy(evt, prediction)
+    prediction = _apply_piezo_frequency_policy(evt, prediction, repo)
 
     line = repo.ensure_line(evt.lineId, evt.siteId, evt.berthId)
 
@@ -229,9 +258,11 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         event.alertMessage = event.responseGuidance["guidance"]["headline"]
     repo.put_event(event)
 
-    # Update the latest snapshot without allowing a slow older invocation to
-    # roll back a newer raw reading. DANGER guidance/RAG can take seconds while
-    # subsequent NORMAL readings finish first.
+    # Update the latest snapshot monotonically by measurement time: a slow
+    # older invocation must never roll back a newer result, but a result that
+    # merely lags newer raw readings (continuous streams: readings every 1-2s,
+    # inference 1.5s+, DANGER guidance seconds more) must still advance the
+    # status — otherwise the dashboard state freezes while Hz keeps updating.
     is_piezo = evt.context.get("sensorKind") == "piezo"
     if is_piezo:
         status_current = repo.apply_line_inference_if_current(
