@@ -118,6 +118,7 @@ class LineStatus:
     deviceOnline: bool = False
     lastSeenAt: Optional[str] = None  # last lifecycle/heartbeat/measurement receipt
     lastMeasurementAt: Optional[str] = None  # device timestamp of last accepted non-idle value
+    statusMeasurementAt: Optional[str] = None  # device timestamp of the measurement that set riskLevel
     sensorMode: str = SENSOR_PENDING
     sensorId: Optional[str] = None  # AWS IoT Thing id attached to this line
     sensorBoundAt: Optional[str] = None
@@ -143,6 +144,7 @@ class LineStatus:
                 "deviceOnline": self.deviceOnline,
                 "lastSeenAt": self.lastSeenAt,
                 "lastMeasurementAt": self.lastMeasurementAt,
+                "statusMeasurementAt": self.statusMeasurementAt,
                 "sensorMode": self.sensorMode,
                 "sensorId": self.sensorId,
                 "sensorBoundAt": self.sensorBoundAt,

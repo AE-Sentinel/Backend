@@ -11,13 +11,22 @@ Given a ValidatedFeatureEvent it:
 from __future__ import annotations
 
 import logging
+import math
 
 from clients import sagemaker_client
+from common import config
 from common.ids import new_request_id, utcnow_iso
 from models import contracts, records
 from models.contracts import ValidatedFeatureEvent
 from models.records import EventRecord
-from services import alert_service, guidance_service, realtime, snapback_service, window_features
+from services import (
+    alert_service,
+    guidance_service,
+    piezo_adapter,
+    realtime,
+    snapback_service,
+    window_features,
+)
 
 log = logging.getLogger(__name__)
 
@@ -27,9 +36,34 @@ _WS_TYPE_BY_RISK = {
     records.DANGER: contracts.WS_RISK_DANGER,
 }
 
-PIEZO_NORMAL_MAX_RATIO = 0.33
-PIEZO_CAUTION_MAX_RATIO = 0.66
-PIEZO_POLICY_VERSION = "piezo-frequency-policy-v1"
+# Piezo severity comes straight from the measured frequency band so integer
+# device readings map deterministically (defaults: <3 Hz NORMAL, 3–5 Hz
+# CAUTION, ≥6 Hz DANGER). Operators may retune the cuts at runtime via the
+# settings API (piezo_adapter.band_settings).
+PIEZO_POLICY_VERSION = "piezo-frequency-policy-v3"
+
+
+def _piezo_band_probabilities(freq_hz: float, bands: dict) -> dict:
+    """Physics-grounded soft class probabilities from band proximity.
+
+    The deterministic cuts stay authoritative for the level, but a logistic
+    transition (width 0.35 Hz) around each operator cut expresses how close
+    the measurement is to a boundary — 3.0 Hz reads ≈50/50 NORMAL/CAUTION
+    instead of a meaningless flat 100%/0%/0%.
+    """
+    width = 0.35
+
+    def _above(cut: float) -> float:
+        x = max(-60.0, min(60.0, (freq_hz - cut) / width))
+        return 1.0 / (1.0 + math.exp(-x))
+
+    above_normal = _above(bands["normalMaxHz"])
+    above_caution = _above(bands["cautionMaxHz"])
+    return {
+        records.NORMAL: 1.0 - above_normal,
+        records.CAUTION: max(0.0, above_normal - above_caution),
+        records.DANGER: above_caution,
+    }
 
 
 def _ema(values: list[float], alpha: float) -> float:
@@ -58,6 +92,7 @@ def _align_class_probabilities(level: str, probs: dict) -> dict:
 def _apply_piezo_frequency_policy(
     evt: ValidatedFeatureEvent,
     prediction: contracts.InferenceResponse,
+    repo=None,
 ) -> contracts.InferenceResponse:
     """Make the physical piezo frequency band authoritative.
 
@@ -65,27 +100,29 @@ def _apply_piezo_frequency_policy(
     to the model are derived from that same value. A model/window artefact must
     therefore never turn a low-frequency normal reading into CAUTION. The ML
     result remains useful during development, while the final operational
-    severity follows the documented load-ratio bands used by the frontend.
+    severity follows the documented frequency bands used by the frontend.
     """
     if evt.context.get("sensorKind") != "piezo":
         return prediction
+    freq_hz = evt.context.get("structuralFreqHz")
+    if not isinstance(freq_hz, (int, float)) or isinstance(freq_hz, bool):
+        return prediction
     ratio = evt.context.get("loadRatio")
     if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
-        return prediction
+        ratio = 0.0
     ratio = max(0.0, min(1.0, float(ratio)))
-    if ratio >= PIEZO_CAUTION_MAX_RATIO:
+    bands = piezo_adapter.band_settings(repo)
+    if float(freq_hz) >= bands["cautionMaxHz"]:
         level = records.DANGER
-    elif ratio >= PIEZO_NORMAL_MAX_RATIO:
+    elif float(freq_hz) >= bands["normalMaxHz"]:
         level = records.CAUTION
     else:
         level = records.NORMAL
     prediction.riskLevel = level
     prediction.riskScore = round(ratio, 3)
-    prediction.classProbabilities = {
-        records.NORMAL: 1.0 if level == records.NORMAL else 0.0,
-        records.CAUTION: 1.0 if level == records.CAUTION else 0.0,
-        records.DANGER: 1.0 if level == records.DANGER else 0.0,
-    }
+    prediction.classProbabilities = _align_class_probabilities(
+        level, _piezo_band_probabilities(float(freq_hz), bands)
+    )
     if PIEZO_POLICY_VERSION not in prediction.modelVersion:
         prediction.modelVersion = f"{prediction.modelVersion}+{PIEZO_POLICY_VERSION}"
     return prediction
@@ -170,6 +207,52 @@ def _warming_up_prediction() -> contracts.InferenceResponse:
     )
 
 
+def _enrich_guidance_with_kb(repo, event: EventRecord, evt: ValidatedFeatureEvent, line) -> None:
+    """Upgrade the instant fallback guidance to the KB-grounded version.
+
+    Runs AFTER the fast status push (the dashboard already turned red) but
+    BEFORE alert dispatch, so the email/SMS body carries real KB citations
+    instead of the fallback template. Bedrock latency therefore delays only
+    the report-grade alert, never the danger signal itself.
+    """
+    if not config.use_response_guidance():
+        return
+    guidance = guidance_service.generate(event, line)
+    if not isinstance(guidance, dict) or guidance == event.responseGuidance:
+        return
+    event.responseGuidance = guidance
+    headline = (guidance.get("guidance") or {}).get("headline")
+    if headline:
+        event.alertMessage = str(headline)
+    repo.put_event(event)
+
+    if evt.context.get("sensorKind") == "piezo":
+        current = repo.get_line(evt.lineId)
+        status_current = bool(current and current.statusMeasurementAt == evt.occurredAt)
+    else:
+        status_current = True
+    now = utcnow_iso()
+    realtime.push(
+        repo,
+        contracts.build_ws_message(
+            _WS_TYPE_BY_RISK.get(event.riskLevel, contracts.WS_LINE_STATUS_UPDATED),
+            evt.traceId,
+            {
+                "lineId": evt.lineId,
+                "riskLevel": event.riskLevel,
+                "riskScore": event.riskScore,
+                "lastEventId": evt.eventId,
+                "occurredAt": evt.occurredAt,
+                "statusCurrent": status_current,
+                "alertMessage": event.alertMessage,
+                "responseGuidance": event.responseGuidance,
+                "snapbackZone": event.snapbackZone.to_dict() if event.snapbackZone else None,
+            },
+            now,
+        ),
+    )
+
+
 def run(repo, evt: ValidatedFeatureEvent) -> dict:
     """Execute the full inference -> store -> notify pipeline for one event.
 
@@ -184,7 +267,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
         request = contracts.build_inference_request(evt, new_request_id(), model_input)
         prediction = contracts.InferenceResponse.from_dict(sagemaker_client.invoke(request))
     prediction = _apply_temporal_policy(repo, evt.lineId, prediction)
-    prediction = _apply_piezo_frequency_policy(evt, prediction)
+    prediction = _apply_piezo_frequency_policy(evt, prediction, repo)
 
     line = repo.ensure_line(evt.lineId, evt.siteId, evt.berthId)
 
@@ -217,14 +300,22 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
     # The Backend owns orchestration. Response Guidance receives the already-confirmed
     # risk and only returns KB-grounded manager guidance; it never reclassifies
     # the event or dispatches notifications itself.
+    #
+    # Latency: the danger signal must never wait for Bedrock. The FIRST push
+    # ships with the instant local fallback guidance; the KB-grounded version
+    # is generated right after that push (_enrich_guidance_with_kb) so the
+    # email/SMS alert carries real citations, then follows as a second
+    # realtime message upgrading the dashboard card.
     if prediction.riskLevel in (records.CAUTION, records.DANGER):
-        event.responseGuidance = guidance_service.generate(event, line)
+        event.responseGuidance = guidance_service.fallback(event, line)
         event.alertMessage = event.responseGuidance["guidance"]["headline"]
     repo.put_event(event)
 
-    # Update the latest snapshot without allowing a slow older invocation to
-    # roll back a newer raw reading. DANGER guidance/RAG can take seconds while
-    # subsequent NORMAL readings finish first.
+    # Update the latest snapshot monotonically by measurement time: a slow
+    # older invocation must never roll back a newer result, but a result that
+    # merely lags newer raw readings (continuous streams: readings every 1-2s,
+    # inference 1.5s+, DANGER guidance seconds more) must still advance the
+    # status — otherwise the dashboard state freezes while Hz keeps updating.
     is_piezo = evt.context.get("sensorKind") == "piezo"
     if is_piezo:
         status_current = repo.apply_line_inference_if_current(
@@ -298,6 +389,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
 
     alert = None
     if prediction.riskLevel in (records.CAUTION, records.DANGER):
+        _enrich_guidance_with_kb(repo, event, evt, line)
         alert = alert_service.dispatch(repo, event, line)
 
     return {

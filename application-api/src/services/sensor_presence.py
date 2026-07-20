@@ -71,6 +71,41 @@ def _push(repo, line, *, offline: bool, sent_at: str) -> None:
     )
 
 
+def clear_line_risk_if_idle(repo, line, feature_event: dict) -> bool:
+    """Idle-band reading ⇒ the rope is at rest (load ratio ≈ 0).
+
+    The frequency band policy already classifies sub-floor readings as normal;
+    only ML event creation is skipped. Deterministically return the shown
+    status to NORMAL (monotonic by measurement time) so the dashboard does not
+    keep an old CAUTION/DANGER while live telemetry reads idle.
+    """
+    now = utcnow_iso()
+    previous = repo.apply_line_idle_status(
+        line.lineId, feature_event["occurredAt"], updated_at=now
+    )
+    if previous is None:
+        return False
+    if previous != records.NORMAL:
+        realtime.push(
+            repo,
+            contracts.build_ws_message(
+                contracts.WS_LINE_STATUS_UPDATED,
+                feature_event["traceId"],
+                {
+                    "lineId": line.lineId,
+                    "riskLevel": records.NORMAL,
+                    "riskScore": 0.0,
+                    "occurredAt": feature_event["occurredAt"],
+                    "statusCurrent": True,
+                    "snapbackZone": None,
+                    "deviceOnline": True,
+                },
+                now,
+            ),
+        )
+    return True
+
+
 def publish_piezo_reading(repo, line, feature_event: dict) -> dict | None:
     """Push an accepted raw piezo value before slow model inference.
 

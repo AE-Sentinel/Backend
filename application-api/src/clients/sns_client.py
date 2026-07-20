@@ -39,6 +39,13 @@ def publish_sms(phone_number: str, message: str) -> str:
         resp = sns.publish(
             PhoneNumber=phone_number,
             Message=message,
+            MessageAttributes={
+                # Transactional: 안전 경보라 이통사 프로모션 필터링을 피해야 함
+                "AWS.SNS.SMS.SMSType": {
+                    "DataType": "String",
+                    "StringValue": "Transactional",
+                },
+            },
         )
         return resp["MessageId"]
 

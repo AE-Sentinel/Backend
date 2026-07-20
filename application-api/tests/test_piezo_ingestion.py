@@ -94,18 +94,110 @@ class PiezoIngestionTest(unittest.TestCase):
     @patch("handlers.piezo.inference_service.run")
     @patch("services.sensor_presence.realtime.push")
     @patch("handlers.piezo.get_repository")
-    def test_idle_frequency_is_ignored_before_inference(self, get_repository, push, run) -> None:
-        del push
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_idle_frequency_publishes_telemetry_without_inference(self, get_repository, push, run) -> None:
         get_repository.return_value = self.repo
         reading = raw_reading(event_id="evt-idle")
-        reading["payload"]["freqHz"] = 6.0
+        reading["payload"]["freqHz"] = 0.5
 
         result = piezo.handler(reading)
 
-        self.assertEqual("IGNORED", result["status"])
+        self.assertEqual("TELEMETRY_ONLY", result["status"])
         self.assertEqual("BELOW_ACTIVE_FREQUENCY", result["reason"])
         run.assert_not_called()
         self.assertIsNone(self.repo.get_event("evt-idle"))
+        # The raw idle reading still reaches the dashboard in realtime.
+        message = push.call_args.args[1]
+        self.assertEqual("sensor.reading.received", message["type"])
+        self.assertEqual(0.5, message["data"]["measurement"]["freqHz"])
+        line = self.repo.get_line("mooring-01")
+        self.assertTrue(line.deviceOnline)
+        self.assertEqual("2026-07-13T09:00:00.000Z", line.lastMeasurementAt)
+
+    @patch("handlers.piezo.inference_service.run")
+    @patch("services.sensor_presence.realtime.push")
+    @patch("handlers.piezo.get_repository")
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_zero_hz_flows_as_idle_telemetry(self, get_repository, push, run) -> None:
+        get_repository.return_value = self.repo
+        reading = raw_reading(event_id="evt-zero")
+        reading["payload"]["freqHz"] = 0.0
+
+        result = piezo.handler(reading)
+
+        self.assertEqual("TELEMETRY_ONLY", result["status"])
+        self.assertEqual("BELOW_ACTIVE_FREQUENCY", result["reason"])
+        run.assert_not_called()
+        message = push.call_args.args[1]
+        self.assertEqual("sensor.reading.received", message["type"])
+        self.assertEqual(0.0, message["data"]["measurement"]["freqHz"])
+        self.assertTrue(self.repo.get_line("mooring-01").deviceOnline)
+
+    @patch("handlers.piezo.inference_service.run")
+    @patch("services.sensor_presence.realtime.push")
+    @patch("handlers.piezo.get_repository")
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_idle_reading_returns_stale_caution_to_normal(self, get_repository, push, run) -> None:
+        """A rope reading idle carries no load: an old CAUTION/DANGER must not
+        stay on the dashboard while live telemetry shows 0 Hz."""
+        get_repository.return_value = self.repo
+        line = self.repo.get_line("mooring-01")
+        line.riskLevel = "CAUTION"
+        line.riskScore = 0.69
+        line.statusMeasurementAt = "2026-07-13T08:59:00.000Z"
+        self.repo.upsert_line_status(line)
+
+        reading = raw_reading(event_id="evt-idle-clear")
+        reading["payload"]["freqHz"] = 0.0
+
+        result = piezo.handler(reading)
+
+        self.assertEqual("TELEMETRY_ONLY", result["status"])
+        run.assert_not_called()
+        current = self.repo.get_line("mooring-01")
+        self.assertEqual("NORMAL", current.riskLevel)
+        self.assertEqual(0.0, current.riskScore)
+        types = [call.args[1]["type"] for call in push.call_args_list]
+        self.assertIn("line.status.updated", types)
+        # The raw reading push still follows so live Hz keeps updating.
+        self.assertEqual("sensor.reading.received", push.call_args.args[1]["type"])
+
+    @patch("handlers.piezo.get_repository")
+    def test_negative_frequency_is_rejected(self, get_repository) -> None:
+        get_repository.return_value = self.repo
+        reading = raw_reading(event_id="evt-neg")
+        reading["payload"]["freqHz"] = -1.0
+
+        result = piezo.handler(reading)
+
+        self.assertEqual("REJECTED", result["status"])
+
+    @patch("handlers.piezo.inference_service.run")
+    @patch("services.sensor_presence.realtime.push")
+    @patch("handlers.piezo.get_repository")
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_out_of_order_idle_frequency_is_ignored(self, get_repository, push, run) -> None:
+        get_repository.return_value = self.repo
+        newer = raw_reading(event_id="evt-newer")
+        newer["payload"]["freqHz"] = 0.8
+        self.assertEqual("TELEMETRY_ONLY", piezo.handler(newer)["status"])
+        push.reset_mock()
+
+        older = raw_reading(event_id="evt-older")
+        older["payload"]["freqHz"] = 0.5
+        older["occurredAt"] = "2026-07-13T08:59:59.000Z"
+
+        result = piezo.handler(older)
+
+        self.assertEqual("IGNORED", result["status"])
+        self.assertEqual("OUT_OF_ORDER_READING", result["reason"])
+        run.assert_not_called()
+        # Presence still updates, but no stale measurement reaches the UI.
+        message = push.call_args.args[1]
+        self.assertEqual("line.status.updated", message["type"])
+        self.assertNotIn("measurement", message["data"])
+        line = self.repo.get_line("mooring-01")
+        self.assertEqual("2026-07-13T09:00:00.000Z", line.lastMeasurementAt)
 
     @patch("handlers.piezo.inference_service.run")
     @patch("services.sensor_presence.realtime.push")
@@ -144,7 +236,7 @@ class PiezoIngestionTest(unittest.TestCase):
     @patch("services.inference_service.alert_service.dispatch", return_value=None)
     def test_realtime_message_carries_new_event_and_raw_piezo_reading(self, dispatch, push) -> None:
         reading = raw_reading()
-        reading["payload"]["freqHz"] = 10.0
+        reading["payload"]["freqHz"] = 2.0
         line = self.repo.get_line_by_sensor_id("piezo-01")
         feature_event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
         validated = validation_service.validate_feature_event(feature_event, self.repo)
@@ -160,42 +252,66 @@ class PiezoIngestionTest(unittest.TestCase):
                 "sensorKind": "PIEZO",
                 "eventId": "evt-piezo-1",
                 "sensorId": "piezo-01",
-                "freqHz": 10.0,
-                "loadRatio": 0.0375,
+                "freqHz": 2.0,
+                "loadRatio": 0.0857,
             },
             message["data"]["measurement"],
         )
         self.assertIsNone(message["data"]["snapbackZone"])
         self.assertEqual("evt-piezo-1", self.repo.get_line("mooring-01").lastEventId)
 
-    @patch("services.inference_service.realtime.push")
-    @patch("services.inference_service.alert_service.dispatch", return_value=None)
-    def test_slow_older_inference_cannot_overwrite_newer_measurement(self, dispatch, push) -> None:
+    def _two_readings(self, older_hz: float, newer_hz: float):
         older = raw_reading(event_id="evt-older")
-        older["payload"]["freqHz"] = 10.0
+        older["payload"]["freqHz"] = older_hz
         newer = raw_reading(event_id="evt-newer")
         newer["occurredAt"] = "2026-07-13T09:00:01.000Z"
         newer["sentAt"] = "2026-07-13T09:00:01.120Z"
-        newer["payload"]["freqHz"] = 12.0
+        newer["payload"]["freqHz"] = newer_hz
 
         line = self.repo.get_line_by_sensor_id("piezo-01")
         older_event = piezo_adapter.to_feature_event(older, line, "piezo-01")
         newer_event = piezo_adapter.to_feature_event(newer, line, "piezo-01")
         older_validated = validation_service.validate_feature_event(older_event, self.repo)
         newer_validated = validation_service.validate_feature_event(newer_event, self.repo)
-
         self.assertIsNotNone(sensor_presence.publish_piezo_reading(self.repo, line, older_event))
         self.assertIsNotNone(sensor_presence.publish_piezo_reading(self.repo, line, newer_event))
+        return older_validated, newer_validated
+
+    @patch("services.inference_service.realtime.push")
+    @patch("services.inference_service.alert_service.dispatch", return_value=None)
+    def test_streaming_results_advance_status_despite_newer_measurements(self, dispatch, push) -> None:
+        """Continuous stream: a result lagging newer raw readings must still
+        advance the status (the dashboard froze at DANGER without this)."""
+        older_validated, newer_validated = self._two_readings(7.0, 1.0)
+
+        # The 7 Hz result lands while the 1 Hz reading is already the newest
+        # measurement — it still owns the status until the 1 Hz result lands.
+        inference_service.run(self.repo, older_validated)
+        self.assertTrue(push.call_args.args[1]["data"]["statusCurrent"])
+        self.assertEqual("DANGER", self.repo.get_line("mooring-01").riskLevel)
+
+        inference_service.run(self.repo, newer_validated)
+        self.assertTrue(push.call_args.args[1]["data"]["statusCurrent"])
+        current = self.repo.get_line("mooring-01")
+        self.assertEqual("NORMAL", current.riskLevel)
+        self.assertEqual("evt-newer", current.lastEventId)
+
+    @patch("services.inference_service.realtime.push")
+    @patch("services.inference_service.alert_service.dispatch", return_value=None)
+    def test_slow_older_inference_cannot_roll_back_newer_status(self, dispatch, push) -> None:
+        """Reversed completion order: the older result must not overwrite the
+        newer measurement's already-applied status."""
+        older_validated, newer_validated = self._two_readings(7.0, 1.0)
+
+        inference_service.run(self.repo, newer_validated)
+        self.assertTrue(push.call_args.args[1]["data"]["statusCurrent"])
+        self.assertEqual("NORMAL", self.repo.get_line("mooring-01").riskLevel)
 
         inference_service.run(self.repo, older_validated)
         self.assertFalse(push.call_args.args[1]["data"]["statusCurrent"])
         current = self.repo.get_line("mooring-01")
-        self.assertEqual("2026-07-13T09:00:01.000Z", current.lastMeasurementAt)
-        self.assertIsNone(current.lastEventId)
-
-        inference_service.run(self.repo, newer_validated)
-        self.assertTrue(push.call_args.args[1]["data"]["statusCurrent"])
-        self.assertEqual("evt-newer", self.repo.get_line("mooring-01").lastEventId)
+        self.assertEqual("NORMAL", current.riskLevel)
+        self.assertEqual("evt-newer", current.lastEventId)
 
     def test_low_frequency_piezo_cannot_remain_caution_from_model(self) -> None:
         prediction = contracts.InferenceResponse(
@@ -214,8 +330,98 @@ class PiezoIngestionTest(unittest.TestCase):
 
         self.assertEqual("NORMAL", result.riskLevel)
         self.assertEqual(0.0, result.riskScore)
-        self.assertEqual(1.0, result.classProbabilities["NORMAL"])
-        self.assertIn("piezo-frequency-policy-v1", result.modelVersion)
+        self.assertGreater(result.classProbabilities["NORMAL"], 0.95)
+        self.assertIn("piezo-frequency-policy-v3", result.modelVersion)
+
+    def test_band_probabilities_are_graded_not_one_hot(self) -> None:
+        """3.5 Hz sits near the NORMAL/CAUTION cut: probabilities must express
+        boundary proximity instead of a flat 100%/0%/0%."""
+        prediction = contracts.InferenceResponse(
+            riskLevel="NORMAL",
+            riskScore=0.1,
+            classProbabilities={"NORMAL": 1.0, "CAUTION": 0.0, "DANGER": 0.0},
+            modelVersion="ae-port-window-xgb-v1",
+            inferenceMs=10,
+        )
+        reading = raw_reading(event_id="evt-graded")
+        reading["payload"]["freqHz"] = 3.5
+        line = self.repo.get_line("mooring-01")
+        event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
+        validated = validation_service.validate_feature_event(event, self.repo)
+
+        result = inference_service._apply_piezo_frequency_policy(validated, prediction, self.repo)
+
+        probs = result.classProbabilities
+        self.assertEqual("CAUTION", result.riskLevel)
+        self.assertGreater(probs["CAUTION"], probs["NORMAL"])
+        self.assertGreater(probs["NORMAL"], 0.01)   # 경계 근접이 수치로 드러남
+        self.assertLess(probs["CAUTION"], 1.0)
+        self.assertAlmostEqual(1.0, sum(probs.values()), places=2)
+
+    def test_operator_band_settings_override_severity_cuts(self) -> None:
+        command_service.update_piezo_bands(
+            self.repo, {"minActiveHz": 1.0, "normalMaxHz": 2.0, "cautionMaxHz": 4.0}
+        )
+        line = self.repo.get_line("mooring-01")
+        for freq_hz, expected in ((1.5, "NORMAL"), (2.5, "CAUTION"), (5.0, "DANGER")):
+            prediction = contracts.InferenceResponse(
+                riskLevel="NORMAL",
+                riskScore=0.1,
+                classProbabilities={"NORMAL": 1.0, "CAUTION": 0.0, "DANGER": 0.0},
+                modelVersion="ae-port-window-xgb-v1",
+                inferenceMs=10,
+            )
+            reading = raw_reading(event_id=f"evt-tuned-{freq_hz}")
+            reading["payload"]["freqHz"] = freq_hz
+            event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
+            validated = validation_service.validate_feature_event(event, self.repo)
+
+            result = inference_service._apply_piezo_frequency_policy(validated, prediction, self.repo)
+
+            self.assertEqual(expected, result.riskLevel, f"freqHz={freq_hz}")
+
+    def test_band_settings_reject_inverted_ranges(self) -> None:
+        from common.errors import AppError
+
+        with self.assertRaises(AppError):
+            command_service.update_piezo_bands(
+                self.repo, {"normalMaxHz": 6.0, "cautionMaxHz": 3.0}
+            )
+
+    @patch("handlers.piezo.inference_service.run")
+    @patch("services.sensor_presence.realtime.push")
+    @patch("handlers.piezo.get_repository")
+    @patch.dict(os.environ, {"PIEZO_MAX_EVENT_AGE_SECONDS": "0"})
+    def test_band_settings_raise_active_floor(self, get_repository, push, run) -> None:
+        get_repository.return_value = self.repo
+        command_service.update_piezo_bands(self.repo, {"minActiveHz": 2.0})
+        reading = raw_reading(event_id="evt-floor")
+        reading["payload"]["freqHz"] = 1.5
+
+        result = piezo.handler(reading)
+
+        self.assertEqual("TELEMETRY_ONLY", result["status"])
+        run.assert_not_called()
+
+    def test_frequency_bands_map_to_demo_severity(self) -> None:
+        line = self.repo.get_line("mooring-01")
+        for freq_hz, expected in ((1.0, "NORMAL"), (2.0, "NORMAL"), (3.0, "CAUTION"),
+                                  (5.0, "CAUTION"), (6.0, "DANGER"), (9.0, "DANGER")):
+            prediction = contracts.InferenceResponse(
+                riskLevel="NORMAL",
+                riskScore=0.1,
+                classProbabilities={"NORMAL": 1.0, "CAUTION": 0.0, "DANGER": 0.0},
+                modelVersion="ae-port-window-xgb-v1",
+                inferenceMs=10,
+            )
+            reading = raw_reading(event_id=f"evt-band-{freq_hz}")
+            reading["payload"]["freqHz"] = freq_hz
+            event = piezo_adapter.to_feature_event(reading, line, "piezo-01")
+            validated = validation_service.validate_feature_event(event, self.repo)
+
+            result = inference_service._apply_piezo_frequency_policy(validated, prediction)
+
+            self.assertEqual(expected, result.riskLevel, f"freqHz={freq_hz}")
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ CONNECTIONS_TABLE = _get("CONNECTIONS_TABLE")
 VESSELS_TABLE = _get("VESSELS_TABLE")
 BOLLARDS_TABLE = _get("BOLLARDS_TABLE")
 SMS_RECIPIENTS_TABLE = _get("SMS_RECIPIENTS_TABLE")
+SETTINGS_TABLE = _get("SETTINGS_TABLE")
 
 # --- IoT device registry (administrator sensor picker) ----------------------
 IOT_SENSOR_DISCOVERY_ENABLED = _get("IOT_SENSOR_DISCOVERY_ENABLED", "false").lower()

@@ -26,8 +26,52 @@ from common.ids import new_event_id, new_trace_id, utcnow_iso
 from models.contracts import SCHEMA_VERSION
 
 # Tunable calibration: slack baseline vs. near-MBL critical natural frequency.
-FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "8.0"))
-FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "32.0"))
+# Demo calibration (2026-07-15): 1 Hz slack → 6 Hz critical, so the ESP32's
+# integer readings map 1–2 NORMAL / 3–5 CAUTION / 6+ DANGER (see
+# inference_service piezo frequency policy).
+FREQ_SLACK_HZ = float(os.getenv("PIEZO_FREQ_SLACK_HZ", "1.0"))
+FREQ_CRIT_HZ = float(os.getenv("PIEZO_FREQ_CRIT_HZ", "6.0"))
+
+# Operator-tunable severity bands, persisted via the settings API. Stored
+# values override the env defaults at runtime without a redeploy.
+BAND_SETTING_ID = "piezo-bands"
+BAND_KEYS = ("minActiveHz", "normalMaxHz", "cautionMaxHz")
+
+
+def band_settings(repo=None) -> dict:
+    """Effective frequency bands: stored operator settings over env defaults.
+
+    Bands: f < minActiveHz → idle telemetry; < normalMaxHz → NORMAL;
+    < cautionMaxHz → CAUTION; otherwise DANGER.
+    """
+    defaults = {
+        "minActiveHz": max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ)),
+        "normalMaxHz": _env_float("PIEZO_NORMAL_MAX_HZ", 3.0),
+        "cautionMaxHz": _env_float("PIEZO_CAUTION_MAX_HZ", 6.0),
+    }
+    if repo is None:
+        return defaults
+    try:
+        stored = repo.get_setting(BAND_SETTING_ID) or {}
+    except Exception:  # noqa: BLE001 - settings must never break ingestion
+        return defaults
+    effective = dict(defaults)
+    for key in BAND_KEYS:
+        value = stored.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = float(value)
+            if math.isfinite(value) and value >= 0:
+                effective[key] = value
+    return effective
+
+
+# ignore_reason codes. BELOW_ACTIVE_FREQUENCY is the only telemetry-grade one:
+# the value is a real current measurement (idle/slack band) and may be shown
+# live on the dashboard — it just must not produce an ML event.
+BELOW_ACTIVE_FREQUENCY = "BELOW_ACTIVE_FREQUENCY"
+STALE_READING = "STALE_READING"
+FUTURE_READING = "FUTURE_READING"
+OUT_OF_ORDER_READING = "OUT_OF_ORDER_READING"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -63,31 +107,41 @@ def load_ratio(freq_hz: float) -> float:
     return _clamp((freq_hz ** 2 - lo2) / (hi2 - lo2), 0.0, 1.0)
 
 
-def ignore_reason(feature_event: dict, line, *, now: datetime | None = None) -> str | None:
-    """Classify idle/noise, delayed and out-of-order device readings.
+def ignore_reason(
+    feature_event: dict,
+    line,
+    *,
+    now: datetime | None = None,
+    active_floor: float | None = None,
+) -> str | None:
+    """Classify delayed, out-of-order and idle-band device readings.
 
-    The default active floor equals the calibrated slack baseline (8 Hz), so
-    observed 1/4/6 Hz idle artefacts do not create ML events. Device timestamps
-    protect the dashboard from delayed MQTT/offline-queue replays.
+    Time validity is checked first: a reading must be current and in order
+    before it can count as telemetry at all. Only then is the active floor
+    applied — BELOW_ACTIVE_FREQUENCY readings (default floor = calibrated
+    slack baseline, 1 Hz) are published as live telemetry by the handler but
+    never create ML events, so sub-1 Hz idle artefacts cannot spam the model.
     """
     context = feature_event["payload"]["context"]
     freq_hz = float(context["structuralFreqHz"])
-    active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
-    if freq_hz < active_floor:
-        return "BELOW_ACTIVE_FREQUENCY"
 
     occurred = _utc_datetime(feature_event["occurredAt"])
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     max_age = max(0.0, _env_float("PIEZO_MAX_EVENT_AGE_SECONDS", 30.0))
     future_skew = max(0.0, _env_float("PIEZO_MAX_FUTURE_SKEW_SECONDS", 5.0))
     if max_age and (current - occurred).total_seconds() > max_age:
-        return "STALE_READING"
+        return STALE_READING
     if (occurred - current).total_seconds() > future_skew:
-        return "FUTURE_READING"
+        return FUTURE_READING
 
     previous = getattr(line, "lastMeasurementAt", None)
     if previous and occurred <= _utc_datetime(previous):
-        return "OUT_OF_ORDER_READING"
+        return OUT_OF_ORDER_READING
+
+    if active_floor is None:
+        active_floor = max(0.0, _env_float("PIEZO_MIN_ACTIVE_HZ", FREQ_SLACK_HZ))
+    if freq_hz < active_floor:
+        return BELOW_ACTIVE_FREQUENCY
     return None
 
 
@@ -131,8 +185,10 @@ def to_feature_event(reading: dict, line, sensor_id: str | None = None) -> dict:
     if freq_hz is None:
         raise ValueError("missing payload.freqHz")
     freq_hz = float(freq_hz)
-    if not math.isfinite(freq_hz) or freq_hz <= 0:
-        raise ValueError("payload.freqHz must be a finite number greater than 0")
+    # 0 Hz is a valid idle reading (device alive, line at rest): it flows as
+    # realtime telemetry via the sub-floor band and never creates an ML event.
+    if not math.isfinite(freq_hz) or freq_hz < 0:
+        raise ValueError("payload.freqHz must be a finite number of at least 0")
 
     sensor_id = sensor_id or resolve_sensor_id(reading)
 
