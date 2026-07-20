@@ -15,7 +15,11 @@ resolve_s3 = true
 confirm_changeset = false
 # Live SageMaker endpoint (port-window XGBoost). Keep set so redeploys don't
 # revert the inference path to the built-in mock classifier.
-parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window KnowledgeBaseId=JOCDF5OOGV GuidanceModelArn=arn:aws:bedrock:ap-northeast-2:727847798739:inference-profile/apac.amazon.nova-lite-v1:0 CallbackUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/ LogoutUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/ AlertEmail=inutubehun@gmail.com"
+# NOTE: AlertEmail은 개인정보라 커밋하지 않는다. 배포 시 반드시
+#   sam deploy --parameter-overrides ... AlertEmail=<수신자주소>
+# 로 함께 전달할 것 — 미전달 시 파라미터가 기본값("")으로 리셋되어
+# SNS 이메일 구독이 삭제된다.
+parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window KnowledgeBaseId=JOCDF5OOGV GuidanceModelArn=arn:aws:bedrock:ap-northeast-2:727847798739:inference-profile/apac.amazon.nova-lite-v1:0 CallbackUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/ LogoutUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/"
 
 [default.sync.parameters]
 watch = false
