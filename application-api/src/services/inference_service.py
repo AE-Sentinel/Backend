@@ -14,6 +14,7 @@ import logging
 import math
 
 from clients import sagemaker_client
+from common import config
 from common.ids import new_request_id, utcnow_iso
 from models import contracts, records
 from models.contracts import ValidatedFeatureEvent
@@ -206,6 +207,52 @@ def _warming_up_prediction() -> contracts.InferenceResponse:
     )
 
 
+def _enrich_guidance_with_kb(repo, event: EventRecord, evt: ValidatedFeatureEvent, line) -> None:
+    """Upgrade the instant fallback guidance to the KB-grounded version.
+
+    Runs AFTER the fast status push (the dashboard already turned red) but
+    BEFORE alert dispatch, so the email/SMS body carries real KB citations
+    instead of the fallback template. Bedrock latency therefore delays only
+    the report-grade alert, never the danger signal itself.
+    """
+    if not config.use_response_guidance():
+        return
+    guidance = guidance_service.generate(event, line)
+    if not isinstance(guidance, dict) or guidance == event.responseGuidance:
+        return
+    event.responseGuidance = guidance
+    headline = (guidance.get("guidance") or {}).get("headline")
+    if headline:
+        event.alertMessage = str(headline)
+    repo.put_event(event)
+
+    if evt.context.get("sensorKind") == "piezo":
+        current = repo.get_line(evt.lineId)
+        status_current = bool(current and current.statusMeasurementAt == evt.occurredAt)
+    else:
+        status_current = True
+    now = utcnow_iso()
+    realtime.push(
+        repo,
+        contracts.build_ws_message(
+            _WS_TYPE_BY_RISK.get(event.riskLevel, contracts.WS_LINE_STATUS_UPDATED),
+            evt.traceId,
+            {
+                "lineId": evt.lineId,
+                "riskLevel": event.riskLevel,
+                "riskScore": event.riskScore,
+                "lastEventId": evt.eventId,
+                "occurredAt": evt.occurredAt,
+                "statusCurrent": status_current,
+                "alertMessage": event.alertMessage,
+                "responseGuidance": event.responseGuidance,
+                "snapbackZone": event.snapbackZone.to_dict() if event.snapbackZone else None,
+            },
+            now,
+        ),
+    )
+
+
 def run(repo, evt: ValidatedFeatureEvent) -> dict:
     """Execute the full inference -> store -> notify pipeline for one event.
 
@@ -253,8 +300,14 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
     # The Backend owns orchestration. Response Guidance receives the already-confirmed
     # risk and only returns KB-grounded manager guidance; it never reclassifies
     # the event or dispatches notifications itself.
+    #
+    # Latency: the danger signal must never wait for Bedrock. The FIRST push
+    # ships with the instant local fallback guidance; the KB-grounded version
+    # is generated right after that push (_enrich_guidance_with_kb) so the
+    # email/SMS alert carries real citations, then follows as a second
+    # realtime message upgrading the dashboard card.
     if prediction.riskLevel in (records.CAUTION, records.DANGER):
-        event.responseGuidance = guidance_service.generate(event, line)
+        event.responseGuidance = guidance_service.fallback(event, line)
         event.alertMessage = event.responseGuidance["guidance"]["headline"]
     repo.put_event(event)
 
@@ -336,6 +389,7 @@ def run(repo, evt: ValidatedFeatureEvent) -> dict:
 
     alert = None
     if prediction.riskLevel in (records.CAUTION, records.DANGER):
+        _enrich_guidance_with_kb(repo, event, evt, line)
         alert = alert_service.dispatch(repo, event, line)
 
     return {

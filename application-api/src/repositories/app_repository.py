@@ -694,7 +694,47 @@ class DynamoAppRepository(InMemoryAppRepository):
         item = resp.get("Item")
         return _event_from_dict(self._from_item(item)) if item else None
 
+    EVENTS_BY_LINE_INDEX = "lineId-occurredAt-index"
+
+    def _query_line_events(self, line_id: str, risk_level, limit: int) -> List[EventRecord]:
+        """Newest-first per-line read via the GSI — the window-assembly hot path."""
+        from boto3.dynamodb.conditions import Key
+
+        events: List[EventRecord] = []
+        page_limit = limit if not risk_level else max(limit * 5, 100)
+        kwargs: dict = {}
+        while True:
+            resp = self._events_tbl.query(
+                IndexName=self.EVENTS_BY_LINE_INDEX,
+                KeyConditionExpression=Key("lineId").eq(line_id),
+                ScanIndexForward=False,
+                Limit=page_limit,
+                **kwargs,
+            )
+            for item in resp.get("Items", []):
+                event = _event_from_dict(self._from_item(item))
+                if risk_level == "ABNORMAL":
+                    if event.riskLevel not in (records.CAUTION, records.DANGER):
+                        continue
+                elif risk_level and event.riskLevel != risk_level:
+                    continue
+                events.append(event)
+                if len(events) >= limit:
+                    return events
+            key = resp.get("LastEvaluatedKey")
+            if not key:
+                return events
+            kwargs["ExclusiveStartKey"] = key
+
     def list_events(self, line_id=None, risk_level=None, limit=50) -> List[EventRecord]:
+        if line_id:
+            from botocore.exceptions import ClientError
+
+            try:
+                return self._query_line_events(line_id, risk_level, limit)
+            except ClientError:
+                # GSI still creating/backfilling: fall back to the scan path.
+                pass
         items = self._scan_all(self._events_tbl)
         events = [_event_from_dict(self._from_item(i)) for i in items]
         if line_id:

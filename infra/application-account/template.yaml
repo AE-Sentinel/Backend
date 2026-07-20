@@ -130,9 +130,24 @@ Resources:
       AttributeDefinitions:
         - AttributeName: eventId
           AttributeType: S
+        - AttributeName: lineId
+          AttributeType: S
+        - AttributeName: occurredAt
+          AttributeType: S
       KeySchema:
         - AttributeName: eventId
           KeyType: HASH
+      # Window assembly reads the last N events per line on EVERY reading; a
+      # full table scan grows with history, so the hot path queries this GSI.
+      GlobalSecondaryIndexes:
+        - IndexName: lineId-occurredAt-index
+          KeySchema:
+            - AttributeName: lineId
+              KeyType: HASH
+            - AttributeName: occurredAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
 
   AlertsTable:
     Type: AWS::DynamoDB::Table

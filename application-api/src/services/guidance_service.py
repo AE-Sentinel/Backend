@@ -147,6 +147,11 @@ def _fallback_response(event: EventRecord, line: LineStatus) -> dict:
     }
 
 
+def fallback(event: EventRecord, line: LineStatus) -> dict:
+    """Instant local guidance (no Bedrock call) for latency-critical dispatch."""
+    return _fallback_response(event, line)
+
+
 def generate(event: EventRecord, line: LineStatus) -> dict:
     """Return valid response guidance, including on RAG failure."""
     if not config.use_response_guidance():
