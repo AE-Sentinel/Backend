@@ -19,7 +19,7 @@ confirm_changeset = false
 #   sam deploy --parameter-overrides ... AlertEmail=<수신자주소>
 # 로 함께 전달할 것 — 미전달 시 파라미터가 기본값("")으로 리셋되어
 # SNS 이메일 구독이 삭제된다.
-parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window KnowledgeBaseId=LWEXZE8ZFE GuidanceModelArn=arn:aws:bedrock:ap-northeast-2:727847798739:inference-profile/apac.amazon.nova-lite-v1:0 CallbackUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/ LogoutUrls=http://localhost:5173/,https://main.ddcrzjuu5yfnn.amplifyapp.com/"
+parameter_overrides = "SageMakerEndpointName=ae-sentinel-port-window KnowledgeBaseId=CPD8VIYV1U GuidanceModelArn=arn:aws:bedrock:ap-northeast-2:814663755627:inference-profile/apac.amazon.nova-lite-v1:0 CallbackUrls=http://localhost:5173/,https://main.d1cf48ghmi5y5c.amplifyapp.com/ LogoutUrls=http://localhost:5173/,https://main.d1cf48ghmi5y5c.amplifyapp.com/"
 
 [default.sync.parameters]
 watch = false
