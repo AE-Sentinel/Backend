@@ -629,8 +629,9 @@ Resources:
       UserPoolName: !Sub "${AWS::StackName}-users"
       AutoVerifiedAttributes: [email]
       UsernameAttributes: [email]
+      # Self sign-up is open but gated by PreSignUpFunction's email allowlist.
       AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: true
+        AllowAdminCreateUserOnly: false
       Policies:
         PasswordPolicy:
           MinimumLength: 8
@@ -643,6 +644,28 @@ Resources:
           AttributeDataType: String
           Required: true
           Mutable: true
+
+  # Rejects self sign-ups whose email is not in the SSM allowlist
+  # (/ae-sentinel/signup-allowed-emails, comma-separated; missing = reject all).
+  PreSignUpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-presignup"
+      CodeUri: ../../application-api/src
+      Handler: handlers.presignup.handler
+      MemorySize: 128
+      Environment:
+        Variables:
+          SIGNUP_ALLOWLIST_PARAM: /ae-sentinel/signup-allowed-emails
+      Policies:
+        - SSMParameterReadPolicy:
+            ParameterName: ae-sentinel/signup-allowed-emails
+      Events:
+        PreSignUp:
+          Type: Cognito
+          Properties:
+            UserPool: !Ref UserPool
+            Trigger: PreSignUp
 
   GoogleIdP:
     Type: AWS::Cognito::UserPoolIdentityProvider
