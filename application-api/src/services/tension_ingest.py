@@ -9,18 +9,22 @@ events, alerts, email and SMS are never touched (2026-11-29 demo decision).
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
 from common.ids import new_trace_id, utcnow_iso
 from models import contracts
-from services import realtime, tension_binding
+from services import alert_service, realtime, tension_binding
 from services.sensor_presence import _sensor_id
 
 SCHEMA_VERSION = "tension.frame.v1"
 LINK_OK = "OK"
 LINK_LOST = "LOST"
 TRANSPORTS = ("HC06", "USB")
+ALARM = 4
+ALERT_COOLDOWN = timedelta(minutes=5)
+log = logging.getLogger(__name__)
 MAX_STATE = 6  # 0 대기 1 영점 2 경보 해제 3 감시 4 경고 5 센서 오류 6 경광등 테스트
 
 
@@ -113,6 +117,7 @@ def ingest(repo, event: dict, *, now: datetime | None = None) -> dict:
     received_at = utcnow_iso()
     trace_id = new_trace_id()
     results = {}
+    onsets: list[tuple[str, dict]] = []
     for ch in channels:
         line_id = ch.pop("lineId")
         tension = {
@@ -124,8 +129,10 @@ def ingest(repo, event: dict, *, now: datetime | None = None) -> dict:
             "observedAt": observed_at,
             "receivedAt": received_at,
         }
-        outcome = repo.apply_line_tension(line_id, tension)
+        outcome, previous = repo.apply_line_tension(line_id, tension)
         results[line_id] = outcome
+        if outcome == "APPLIED" and tension.get("state") == ALARM and (previous or {}).get("state") != ALARM:
+            onsets.append((line_id, tension))
         if outcome == "APPLIED":
             realtime.push(
                 repo,
@@ -136,4 +143,13 @@ def ingest(repo, event: dict, *, now: datetime | None = None) -> dict:
                     received_at,
                 ),
             )
-    return {"status": "OK", "link": link, "observedAt": observed_at, "lines": results}
+    alerts = []
+    for line_id, tension in onsets:  # after the WebSocket pushes: the screen never waits for email/SMS
+        try:
+            stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"  # noqa: E731 - one clock for claim and cutoff
+            line = repo.get_line(line_id)
+            if line is not None and repo.claim_tension_alert(line_id, stamp(now), stamp(now - ALERT_COOLDOWN)):
+                alerts.append(alert_service.dispatch_tension(repo, line, tension, trace_id).alertId)
+        except Exception:  # noqa: BLE001 - a failed alert must not drop the frame
+            log.exception("tension alert failed for %s", line_id)
+    return {"status": "OK", "link": link, "observedAt": observed_at, "lines": results, "alerts": alerts}

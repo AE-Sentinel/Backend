@@ -123,6 +123,7 @@ class InMemoryAppRepository:
         self._alerts: dict[str, AlertRecord] = {}
         self._sms_recipients: dict[str, SmsRecipientRecord] = {}
         self._settings: dict[str, dict] = {}
+        self._tension_alerts: dict[str, str] = {}  # lineId -> last tension alert time
         self._connections: set[str] = set()
         self._seen_events: set[str] = set()
         self._vessels: dict[str, VesselRecord] = {}
@@ -214,15 +215,22 @@ class InMemoryAppRepository:
     def apply_line_tension(self, line_id: str, tension: dict) -> str:
         """Store a tension frame only if strictly newer (by gateway ``observedAt``).
 
-        Returns ``APPLIED``, ``STALE`` (duplicate/out-of-order) or ``NO_LINE``.
+        Returns (``APPLIED`` | ``STALE`` | ``NO_LINE``, replaced frame or None).
         """
         line = self.get_line(line_id)
         if line is None:
-            return "NO_LINE"
+            return "NO_LINE", None
         if line.tension and tension["observedAt"] <= line.tension.get("observedAt", ""):
-            return "STALE"
-        line.tension = tension
-        return "APPLIED"
+            return "STALE", None
+        previous, line.tension = line.tension, tension
+        return "APPLIED", previous
+
+    def claim_tension_alert(self, line_id: str, now_iso: str, cutoff_iso: str) -> bool:
+        last = self._tension_alerts.get(line_id)
+        if last is not None and last >= cutoff_iso:
+            return False
+        self._tension_alerts[line_id] = now_iso
+        return True
 
     def apply_line_idle_status(
         self, line_id: str, measurement_at: str, updated_at: str
@@ -609,7 +617,7 @@ class DynamoAppRepository(InMemoryAppRepository):
         from botocore.exceptions import ClientError
 
         try:
-            self._lines_tbl.update_item(
+            resp = self._lines_tbl.update_item(
                 Key={"lineId": line_id},
                 UpdateExpression="SET tension = :t",
                 ConditionExpression=(
@@ -620,13 +628,39 @@ class DynamoAppRepository(InMemoryAppRepository):
                     ":t": self._to_item(tension),
                     ":o": tension["observedAt"],
                 },
+                ReturnValues="UPDATED_OLD",
                 ReturnValuesOnConditionCheckFailure="ALL_OLD",
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return "STALE" if exc.response.get("Item") else "NO_LINE"
+                return ("STALE" if exc.response.get("Item") else "NO_LINE"), None
             raise
-        return "APPLIED"
+        old = (resp.get("Attributes") or {}).get("tension")
+        return "APPLIED", (self._from_item(old) if old else None)
+
+    def claim_tension_alert(self, line_id: str, now_iso: str, cutoff_iso: str) -> bool:
+        """Atomic per-line alert cooldown across concurrent ingest invocations.
+
+        shortcut: tensionAlertAt is not part of LineStatus, so a full put_item of
+        the line resets the cooldown; move it into the record if that matters.
+        """
+        from botocore.exceptions import ClientError
+
+        try:
+            self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression="SET tensionAlertAt = :now",
+                ConditionExpression=(
+                    "attribute_exists(lineId) AND "
+                    "(attribute_not_exists(tensionAlertAt) OR tensionAlertAt < :cutoff)"
+                ),
+                ExpressionAttributeValues={":now": now_iso, ":cutoff": cutoff_iso},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
 
     def apply_line_idle_status(
         self, line_id: str, measurement_at: str, updated_at: str

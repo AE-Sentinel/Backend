@@ -12,7 +12,8 @@ from services import realtime
 log = logging.getLogger(__name__)
 
 
-def _recipient_matches(recipient: SmsRecipientRecord, event: EventRecord) -> bool:
+def _recipient_matches(recipient: SmsRecipientRecord, event) -> bool:
+    """``event`` is anything with siteId/berthId (an EventRecord or a LineStatus)."""
     if not recipient.enabled or not recipient.smsOptIn:
         return False
     if recipient.siteId and recipient.siteId != event.siteId:
@@ -22,7 +23,7 @@ def _recipient_matches(recipient: SmsRecipientRecord, event: EventRecord) -> boo
     return True
 
 
-def _dispatch_sms_recipients(repo, event: EventRecord, message: str) -> int:
+def _dispatch_sms_recipients(repo, event, message: str) -> int:
     sent = 0
     now = utcnow_iso()
     for recipient in repo.list_sms_recipients():
@@ -36,8 +37,8 @@ def _dispatch_sms_recipients(repo, event: EventRecord, message: str) -> int:
             sent += 1
         except Exception:  # noqa: BLE001
             log.exception(
-                "failed to send SMS alert for event %s to recipient %s",
-                event.eventId,
+                "failed to send SMS alert for %s to recipient %s",
+                getattr(event, "eventId", None) or getattr(event, "lineId", "?"),
                 recipient.recipientId,
             )
     return sent
@@ -126,4 +127,43 @@ def dispatch(repo, event: EventRecord, line: LineStatus) -> AlertRecord | None:
             utcnow_iso(),
         ),
     )
+    return alert
+
+
+TENSION_METHOD = "복합센서 임계값 경고"
+
+
+def dispatch_tension(repo, line: LineStatus, tension: dict, trace_id: str) -> AlertRecord:
+    """Email (SNS topic) + SMS for a load-cell alarm onset. Not an AI event:
+    nothing is written to the events table, only the alert delivery record."""
+    channel, change = tension.get("channel"), tension.get("change")
+    on, off = tension.get("onCount"), tension.get("offCount")
+    fmt = lambda v: "—" if v is None else f"{v:,}"  # noqa: E731
+    relay = "ON" if tension.get("relay") else "OFF"
+    email = "\n".join([
+        f"[{TENSION_METHOD}] 센서 {channel} · 계류삭 {line.lineId}",
+        f"선박 {line.vesselId or '-'} · 선석 {line.berthId}",
+        f"변화량 {fmt(change)} ADC count (켜짐 기준 {fmt(on)}, 해제 기준 {fmt(off)})",
+        f"경광등 릴레이 출력 {relay}",
+        f"측정 시각 {tension.get('observedAt')}",
+        "",
+        "값은 영점 대비 ADC count 변화량이며 실제 장력(N)이나 AI 파단 확률이 아닙니다.",
+        "현장에서 계류삭 상태를 확인하고 위험 반경 밖으로 인원을 대피시키십시오.",
+    ])
+    sms = f"[AE-Sentinel] 복합센서 경고 센서{channel} {line.lineId} {fmt(change)}count"
+    message_id = sns_client.publish(subject=f"[AE-Sentinel] 복합센서 경고 {line.lineId} (센서 {channel})", message=email)
+    sms_count = _dispatch_sms_recipients(repo, line, sms)
+    alert = AlertRecord(
+        alertId=new_alert_id(),
+        eventId=f"tension-{line.lineId}-{tension.get('observedAt')}",
+        lineId=line.lineId,
+        riskLevel="DANGER",
+        message=email,
+        channel="TENSION_EMAIL+SMS",
+        sentAt=utcnow_iso(),
+        traceId=trace_id,
+        messageId=message_id,
+        smsRecipientCount=sms_count,
+    )
+    repo.put_alert(alert)
     return alert
