@@ -96,6 +96,7 @@ WS_RISK_DANGER = "risk.danger.detected"
 WS_SNAPBACK_ZONE_UPDATED = "snapback.zone.updated"
 WS_ALERT_SENT = "alert.sent"
 WS_DEVICE_OFFLINE = "device.offline"
+WS_TENSION_READING_RECEIVED = "tension.reading.received"
 
 
 def build_ws_message(msg_type: str, trace_id: str, data: dict, sent_at: str) -> dict:

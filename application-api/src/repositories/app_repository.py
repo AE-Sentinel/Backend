@@ -205,6 +205,19 @@ class InMemoryAppRepository:
         self.upsert_line_status(line)
         return True
 
+    def apply_line_tension(self, line_id: str, tension: dict) -> str:
+        """Store a tension frame only if strictly newer (by gateway ``observedAt``).
+
+        Returns ``APPLIED``, ``STALE`` (duplicate/out-of-order) or ``NO_LINE``.
+        """
+        line = self.get_line(line_id)
+        if line is None:
+            return "NO_LINE"
+        if line.tension and tension["observedAt"] <= line.tension.get("observedAt", ""):
+            return "STALE"
+        line.tension = tension
+        return "APPLIED"
+
     def apply_line_idle_status(
         self, line_id: str, measurement_at: str, updated_at: str
     ) -> Optional[str]:
@@ -571,6 +584,30 @@ class DynamoAppRepository(InMemoryAppRepository):
             raise
         return True
 
+    def apply_line_tension(self, line_id: str, tension: dict) -> str:
+        """Conditional write: concurrent Lambda invocations never roll a frame back."""
+        from botocore.exceptions import ClientError
+
+        try:
+            self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression="SET tension = :t",
+                ConditionExpression=(
+                    "attribute_exists(lineId) AND "
+                    "(attribute_not_exists(tension.observedAt) OR tension.observedAt < :o)"
+                ),
+                ExpressionAttributeValues={
+                    ":t": self._to_item(tension),
+                    ":o": tension["observedAt"],
+                },
+                ReturnValuesOnConditionCheckFailure="ALL_OLD",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return "STALE" if exc.response.get("Item") else "NO_LINE"
+            raise
+        return "APPLIED"
+
     def apply_line_idle_status(
         self, line_id: str, measurement_at: str, updated_at: str
     ) -> Optional[str]:
@@ -931,6 +968,7 @@ def _line_from_dict(d: dict) -> LineStatus:
         sensorBoundAt=d.get("sensorBoundAt"),
         bollardId=d.get("bollardId"),
         vesselId=d.get("vesselId"),
+        tension=d.get("tension"),
     )
 
 
@@ -944,6 +982,7 @@ def _bollard_from_dict(d: dict) -> BollardRecord:
         updatedAt=d.get("updatedAt", ""),
         label=d.get("label"),
         twinSlot=(int(d["twinSlot"]) if d.get("twinSlot") is not None else None),
+        source=d.get("source"),
     )
 
 
@@ -961,6 +1000,12 @@ def _vessel_from_dict(d: dict) -> VesselRecord:
         lat=d.get("lat"),
         lon=d.get("lon"),
         status=d.get("status", "BERTHED"),
+        callSign=d.get("callSign"),
+        nationality=d.get("nationality"),
+        grossTonnage=d.get("grossTonnage"),
+        portCallArrivedAt=d.get("portCallArrivedAt"),
+        source=d.get("source"),
+        portMisDepartedAt=d.get("portMisDepartedAt"),
     )
 
 

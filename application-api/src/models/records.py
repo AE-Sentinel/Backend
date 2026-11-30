@@ -91,6 +91,7 @@ class BollardRecord:
     updatedAt: str
     label: Optional[str] = None
     twinSlot: Optional[int] = None  # bound digital-twin post number (1-based)
+    source: Optional[str] = None  # "PORT_MIS": created by the Port-MIS mooring sync
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))
@@ -124,10 +125,15 @@ class LineStatus:
     sensorBoundAt: Optional[str] = None
     bollardId: Optional[str] = None  # current quay attachment point
     vesselId: Optional[str] = None  # transient: vessel moored on this line right now
+    # Latest load-cell threshold frame (services.tension_ingest). Kept apart from
+    # the AI riskLevel; round-tripped so put_item does not drop it.
+    tension: Optional[dict] = None
 
     @property
     def provisioned(self) -> bool:
-        return self.sensorMode != SENSOR_PENDING
+        # A gateway-mapped load cell (tension) is a physical sensor too, so the
+        # Port-MIS sync must not auto-remove its line on a departure report.
+        return self.sensorMode != SENSOR_PENDING or bool(self.tension)
 
     def to_dict(self) -> dict:
         return _clean(
@@ -150,6 +156,7 @@ class LineStatus:
                 "sensorBoundAt": self.sensorBoundAt,
                 "bollardId": self.bollardId,
                 "vesselId": self.vesselId,
+                "tension": self.tension,
             }
         )
 
@@ -269,6 +276,15 @@ class VesselRecord:
     lat: Optional[float] = None
     lon: Optional[float] = None
     status: str = "BERTHED"
+    # Port-MIS reference when registered from a real 입출항 신고 (dedupes the twin's real-only list).
+    callSign: Optional[str] = None
+    nationality: Optional[str] = None
+    grossTonnage: Optional[float] = None
+    portCallArrivedAt: Optional[str] = None
+    # "PORT_MIS": registered automatically by the Port-MIS mooring sync (sensorless lines).
+    source: Optional[str] = None
+    # Set by the sync when Port-MIS reports a departure but the vessel needs an operator departure.
+    portMisDepartedAt: Optional[str] = None
 
     def to_dict(self) -> dict:
         return _clean(asdict(self))

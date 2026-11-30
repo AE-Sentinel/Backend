@@ -350,6 +350,87 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SummaryResponse" }
 
+  /v1/assistant/messages:
+    post:
+      tags: [Dashboard]
+      summary: AI 대응 가이드 질문 접수 (답변은 WebSocket assistant.* 프레임)
+      description: >
+        Cognito 사용자(sub)당 동시 답변 1건, 대화당 질문 20개까지 받습니다. 접수 후
+        Assistant Lambda가 Claude Opus 4.6으로 답변을 생성해 connectionId로 스트리밍합니다.
+        connectionId는 WebSocket에 {"action":"whoami"}를 보내 받은 값입니다.
+      operationId: askAssistant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversationId, requestId, connectionId, message]
+              properties:
+                conversationId: { type: string, pattern: "^[A-Za-z0-9-]{8,64}$" }
+                requestId: { type: string, pattern: "^[A-Za-z0-9-]{8,64}$" }
+                connectionId: { type: string }
+                message: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        "201":
+          description: 접수됨 ({requestId, conversationId, status:"accepted"})
+        "401": { description: 로그인 필요 (UNAUTHORIZED) }
+        "403": { description: 다른 사용자의 대화 (ASSISTANT_FORBIDDEN) }
+        "409": { description: 이전 답변 생성 중 (ASSISTANT_BUSY) }
+        "429": { description: 대화당 질문 수 초과 (ASSISTANT_TURN_LIMIT) }
+
+  /v1/port/marine:
+    get:
+      tags: [Dashboard]
+      summary: 부산항 해양 실측 조회 (국립해양조사원 조위관측소, 5분 캐시)
+      description: >
+        국립해양조사원 조위관측소 최신 관측데이터(dtRecent)와 조석예보 고·저조(tideFcstHghLw)를
+        조회해 반환합니다. 상류 호출이 실패하면 직전 값을 `stale: true`로 반환하고,
+        직전 값도 없으면 503 `MARINE_UNAVAILABLE`을 반환합니다.
+      operationId: getPortMarine
+      responses:
+        "200":
+          description: 최신 관측값과 다음 고조·저조
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MarineContext" }
+        "503":
+          description: 관측 데이터를 가져오지 못함
+
+  /v1/port/calls:
+    get:
+      tags: [Dashboard]
+      summary: 부산 북항 화물선 재항·최근 입출항 (해양수산부 Port-MIS 입출항 신고, 10분 캐시)
+      description: >
+        최근 7일 입항 신고를 조회해 북항 화물 부두(신선대, 감만, 신감만, 자성대, 우암, 중앙부두, 양곡)의
+        화물선만 남깁니다. 출항 신고가 없거나 출항 시각이 미래인 선박을 재항으로 봅니다.
+      operationId: getPortCalls
+      responses:
+        "200":
+          description: 재항 선박과 최근 24시간 입출항
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PortCalls" }
+        "503":
+          description: 입출항 신고 데이터를 가져오지 못함
+
+  /v1/port/log:
+    get:
+      tags: [Dashboard]
+      summary: 관제일지 (입출항 신고·위험 판정·경보·선박 상태·도선 풍속 기준 변화, 최신 순)
+      operationId: getPortLog
+      parameters:
+        - { name: from, in: query, required: false, schema: { type: string, format: date-time }, description: 기본 to - 24시간 }
+        - { name: to, in: query, required: false, schema: { type: string, format: date-time }, description: 기본 현재 }
+      responses:
+        "200":
+          description: 기간 안 기록(최대 1,000건). 실패한 출처는 unavailable에 표시
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PortLog" }
+        "400":
+          description: 형식 오류, from ≥ to, 기간 14일 초과 (`VALIDATION_ERROR`)
+
   /v1/alerts:
     get:
       tags: [Alerts]
@@ -379,6 +460,23 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AlertResponse" }
+        "404":
+          description: 경보 없음 (`ALERT_NOT_FOUND`)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+    delete:
+      tags: [Alerts]
+      summary: 경보 삭제
+      operationId: deleteAlert
+      parameters: [{ $ref: "#/components/parameters/AlertId" }]
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteResponse" }
         "404":
           description: 경보 없음 (`ALERT_NOT_FOUND`)
           content:
@@ -451,22 +549,6 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DeleteResponse" }
-    delete:
-      tags: [Alerts]
-      summary: 경보 삭제
-      operationId: deleteAlert
-      parameters: [{ $ref: "#/components/parameters/AlertId" }]
-      responses:
-        "200":
-          description: 삭제 결과
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/DeleteResponse" }
-        "404":
-          description: 경보 없음 (`ALERT_NOT_FOUND`)
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
 
   /v1/alerts/test:
     post:
@@ -862,6 +944,21 @@ components:
         sensorBoundAt: { type: string, format: date-time, nullable: true }
         bollardId: { type: string, nullable: true, description: "현재 안벽 연결 지점(볼라드당 최대 2개)" }
         vesselId: { type: string, nullable: true, description: "접안 세션 동안만 연결되는 선박(시간제; 없으면 항상 NORMAL)" }
+        tension:
+          type: object
+          nullable: true
+          description: "장력센서 임계값 프레임(ws-tension-message.v1의 data.tension과 동일). 값은 영점 대비 ADC count 변화량이며 AI riskLevel과 분리됨"
+          properties:
+            channel: { type: integer, enum: [1, 2] }
+            link: { type: string, enum: [OK, LOST] }
+            state: { type: integer, minimum: 0, maximum: 6, description: "0 대기, 1 영점, 2 경보 해제, 3 감시, 4 경고, 5 센서 오류, 6 경광등 테스트" }
+            change: { type: integer, nullable: true, description: "null은 유효 측정 없음" }
+            onCount: { type: integer }
+            offCount: { type: integer }
+            relay: { type: boolean, description: "릴레이 출력 명령" }
+            armed: { type: boolean }
+            observedAt: { type: string, format: date-time }
+            receivedAt: { type: string, format: date-time }
 
     GuidanceContent:
       type: object
@@ -1171,6 +1268,109 @@ components:
           properties:
             data: { $ref: "#/components/schemas/EventRecord" }
 
+    PortCallVessel:
+      type: object
+      properties:
+        callSign: { type: string }
+        name: { type: string }
+        nationality: { type: string }
+        type: { type: string, description: Port-MIS 선박종류명 }
+        kind: { type: string, enum: [container, bulk, tanker, generic] }
+        grossTonnage: { type: integer, nullable: true }
+        berth: { type: string, description: 계선시설명 }
+        arrivedAt: { type: string, format: date-time, nullable: true }
+        departureEta: { type: string, format: date-time, nullable: true }
+        loaEstimateM: { type: number, nullable: true, description: 총톤수 추정(6.5·GT^(1/3)) }
+        beamEstimateM: { type: number, nullable: true }
+        terminal: { type: object, nullable: true, properties: { name: { type: string }, berthM: { type: number }, seawardDeg: { type: number } } }
+        berthCheck: { type: object, properties: { status: { type: string, enum: [PASS, MARGINAL, FAIL, UNKNOWN] }, requiredM: { type: number, nullable: true }, berthM: { type: number, nullable: true } } }
+        hoursInPort: { type: number, description: inPort 항목에만 있음 }
+        longStay: { type: boolean, description: 72시간 이상 재항 }
+        exposure:
+          type: object
+          nullable: true
+          description: inPort 항목에만 있음. 해양 실측 조회 실패 시 null
+          properties:
+            beamMs: { type: number }
+            beamFraction: { type: number }
+            offBerth: { type: boolean }
+            high: { type: boolean }
+        event: { type: string, enum: [ARRIVAL, DEPARTURE], description: recent 항목에만 있음 }
+        at: { type: string, format: date-time, description: recent 항목에만 있음 }
+    PortCalls:
+      type: object
+      properties:
+        source: { type: string, example: MOF_PORT_MIS }
+        portAuthority: { type: object, properties: { code: { type: string, example: "020" }, name: { type: string } } }
+        window: { type: object, properties: { from: { type: string, format: date }, to: { type: string, format: date } } }
+        inPort: { type: array, items: { $ref: "#/components/schemas/PortCallVessel" } }
+        recent: { type: array, items: { $ref: "#/components/schemas/PortCallVessel" } }
+        reportsScanned: { type: integer }
+        truncated: { type: boolean }
+        fetchedAt: { type: string, format: date-time }
+        stale: { type: boolean }
+        wind: { type: object, nullable: true, description: 해양 실측 요약(풍속·순간·풍향·도선 상태) }
+        terminals: { type: array, items: { type: object }, description: 북항 부두 제원·안벽 방위(근사) }
+        defaultTerminal: { type: string }
+    PortLog:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              at: { type: string, format: date-time }
+              kind: { type: string, enum: [PORT_ARRIVAL, PORT_DEPARTURE, RISK_EVENT, ALERT, VESSEL_STATUS, WIND_THRESHOLD] }
+              source: { type: string, enum: [PORT_MIS, SENSOR, ALERT, MANAGED, KHOA] }
+              title: { type: string }
+              detail: { type: string }
+        truncated: { type: boolean }
+        unavailable: { type: array, items: { type: string, enum: [portCalls, marine] } }
+        generatedAt: { type: string, format: date-time }
+
+    MarineContext:
+      type: object
+      properties:
+        source: { type: string, example: KHOA }
+        station:
+          type: object
+          properties:
+            code: { type: string, example: DT_0005 }
+            name: { type: string, example: 부산 }
+            lat: { type: number, nullable: true }
+            lon: { type: number, nullable: true }
+        observedAt: { type: string, format: date-time, description: 관측 시각(KST) }
+        tideCm: { type: number, nullable: true, description: 조위(cm) }
+        tideTrend: { type: string, nullable: true, enum: [RISING, FALLING, STEADY], description: 30분 전 대비 ±2cm 기준 }
+        windSpeedMs: { type: number, nullable: true }
+        windDirDeg: { type: number, nullable: true }
+        gustMs: { type: number, nullable: true, description: 최대순간풍속(m/s) }
+        airTempC: { type: number, nullable: true }
+        pressureHpa: { type: number, nullable: true }
+        waterTempC: { type: number, nullable: true }
+        currentSpeedMs: { type: number, nullable: true }
+        currentDirDeg: { type: number, nullable: true }
+        nextTide:
+          type: object
+          nullable: true
+          properties:
+            type: { type: string, enum: [HIGH, LOW] }
+            at: { type: string, format: date-time }
+            levelCm: { type: number, nullable: true }
+        fetchedAt: { type: string, format: date-time }
+        pilotage:
+          type: object
+          description: 부산항도선사회 도선중단 기준 1) 풍속 15 m/s 대비 상태(시정·UKC 미판정)
+          properties:
+            limitMs: { type: number, example: 15 }
+            warnMs: { type: number, example: 12 }
+            status: { type: string, enum: [NORMAL, APPROACHING, EXCEEDED, UNKNOWN] }
+        pilotageEvents: { type: array, items: { type: object }, description: 최근 24시간 상태 변화 }
+        stale: { type: boolean, description: 상류 실패로 직전 값을 반환한 경우 true }
+
     SummaryResponse:
       allOf:
         - $ref: "#/components/schemas/EnvelopeBase"
@@ -1256,6 +1456,10 @@ components:
         lat: { type: number, nullable: true, example: 34.7842 }
         lon: { type: number, nullable: true, example: 126.517 }
         status: { type: string, enum: [BERTHED, APPROACHING, DEPARTED] }
+        callSign: { type: string, nullable: true, description: Port-MIS 호출부호(실데이터 선박에서 등록한 경우) }
+        nationality: { type: string, nullable: true, description: Port-MIS 선박국가명 }
+        grossTonnage: { type: number, nullable: true, description: Port-MIS 국제총톤수 }
+        portCallArrivedAt: { type: string, format: date-time, nullable: true, description: Port-MIS 입항 일시 }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
 
@@ -1273,6 +1477,10 @@ components:
         lat: { type: number }
         lon: { type: number }
         status: { type: string, enum: [BERTHED, APPROACHING, DEPARTED] }
+        callSign: { type: string }
+        nationality: { type: string }
+        grossTonnage: { type: number }
+        portCallArrivedAt: { type: string, format: date-time }
 
     VesselUpdate:
       type: object
@@ -1287,6 +1495,10 @@ components:
         lat: { type: number }
         lon: { type: number }
         status: { type: string, enum: [BERTHED, APPROACHING, DEPARTED] }
+        callSign: { type: string }
+        nationality: { type: string }
+        grossTonnage: { type: number }
+        portCallArrivedAt: { type: string, format: date-time }
 
     VesselResponse:
       allOf:

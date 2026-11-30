@@ -451,6 +451,10 @@ Resources:
           IOT_SENSOR_DISCOVERY_ENABLED: "true"
           RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: iot:Publish
+              Resource: !Sub "arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/aesentinel/factorypulse_gateway_01/tension/config/set"
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }

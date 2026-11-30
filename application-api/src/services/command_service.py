@@ -505,6 +505,10 @@ def create_vessel(repo, body: dict) -> dict:
         lat=_optnum(body.get("lat")),
         lon=_optnum(body.get("lon")),
         status=body.get("status", "BERTHED"),
+        callSign=(body.get("callSign") or "").strip() or None,
+        nationality=body.get("nationality") or None,
+        grossTonnage=_optnum(body.get("grossTonnage")),
+        portCallArrivedAt=body.get("portCallArrivedAt") or None,
     )
     repo.put_vessel(vessel)
     return vessel.to_dict()
@@ -514,10 +518,10 @@ def update_vessel(repo, vessel_id: str, body: dict) -> dict:
     vessel = repo.get_vessel(vessel_id)
     if vessel is None:
         raise AppError(VESSEL_NOT_FOUND, f"vesselId {vessel_id} was not found", 404)
-    for key in ("name", "siteId", "berthId", "imo", "vesselType", "status"):
+    for key in ("name", "siteId", "berthId", "imo", "vesselType", "status", "callSign", "nationality", "portCallArrivedAt"):
         if key in body:
             setattr(vessel, key, body[key])
-    for key in ("lengthOverallM", "lat", "lon"):
+    for key in ("lengthOverallM", "lat", "lon", "grossTonnage"):
         if key in body:
             setattr(vessel, key, _optnum(body[key]))
     vessel.updatedAt = utcnow_iso()
@@ -702,6 +706,7 @@ def depart_vessel(repo, vessel_id: str) -> dict:
         released.append(line.lineId)
 
     vessel.status = "DEPARTED"
+    vessel.portMisDepartedAt = None  # the operator handled the Port-MIS departure notice
     vessel.updatedAt = utcnow_iso()
     repo.put_vessel(vessel)
     return {"vessel": vessel.to_dict(), "releasedLineIds": released}
