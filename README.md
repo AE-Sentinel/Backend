@@ -1,5 +1,7 @@
 # AE-Sentinel Backend
 
+실시간 장력센서 역치 설정 API와 운영 소스 동기화 범위는 [TENSION_THRESHOLDS.md](TENSION_THRESHOLDS.md)를 참고한다.
+
 음향 방출(AE) 기반 계류삭 파단 예측·관제의 **서버리스 백엔드**(AWS Application
 Account). IoT에서 올라온 AE 이벤트를 검증하고, 최근 이벤트 **윈도**로 위험도를
 추론하며, 위험 판정 시 스냅백 위험구역 계산·경보(SNS)·실시간 전파(WebSocket)까지
