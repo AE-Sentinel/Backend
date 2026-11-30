@@ -97,6 +97,18 @@ class BollardRecord:
         return _clean(asdict(self))
 
 
+# Load-cell channels of one IoT Thing: sensorId "<thingName>#<channel>" (e.g. factorypulse_gateway_01#1).
+TENSION_SENSOR_SEP = "#"
+
+
+def tension_sensor_id(device_id: str, channel: int) -> str:
+    return f"{device_id}{TENSION_SENSOR_SEP}{channel}"
+
+
+def is_tension_sensor_id(sensor_id: Optional[str]) -> bool:
+    return bool(sensor_id) and TENSION_SENSOR_SEP in sensor_id
+
+
 @dataclass
 class LineStatus:
     """Latest state of one individually instrumented mooring line.

@@ -223,6 +223,8 @@ class InMemoryAppRepository:
         if line.tension and tension["observedAt"] <= line.tension.get("observedAt", ""):
             return "STALE", None
         previous, line.tension = line.tension, tension
+        line.lastSeenAt = tension.get("receivedAt")
+        line.deviceOnline = line.sensorMode == records.SENSOR_DEVICE
         return "APPLIED", previous
 
     def claim_tension_alert(self, line_id: str, now_iso: str, cutoff_iso: str) -> bool:
@@ -619,7 +621,8 @@ class DynamoAppRepository(InMemoryAppRepository):
         try:
             resp = self._lines_tbl.update_item(
                 Key={"lineId": line_id},
-                UpdateExpression="SET tension = :t",
+                # A frame proves the gateway is alive: same presence fields the piezo path refreshes.
+                UpdateExpression="SET tension = :t, lastSeenAt = :seen, deviceOnline = :on",
                 ConditionExpression=(
                     "attribute_exists(lineId) AND "
                     "(attribute_not_exists(tension.observedAt) OR tension.observedAt < :o)"
@@ -627,6 +630,8 @@ class DynamoAppRepository(InMemoryAppRepository):
                 ExpressionAttributeValues={
                     ":t": self._to_item(tension),
                     ":o": tension["observedAt"],
+                    ":seen": tension.get("receivedAt"),
+                    ":on": True,
                 },
                 ReturnValues="UPDATED_OLD",
                 ReturnValuesOnConditionCheckFailure="ALL_OLD",

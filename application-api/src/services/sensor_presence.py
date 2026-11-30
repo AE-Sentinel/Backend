@@ -164,34 +164,51 @@ def update(repo, event: dict) -> dict:
         raise ValueError("sensorStatus must be CONNECTED, DISCONNECTED, or HEARTBEAT")
 
     sensor_id = _sensor_id(event)
-    line = repo.get_line_by_sensor_id(sensor_id)
-    if line is None:
+    lines = _lines_of_device(repo, sensor_id)
+    if not lines:
         # The lifecycle event is valid, but there is no line state to update.
         return {"status": "UNASSIGNED", "sensorId": sensor_id}
 
     seen_at = _event_time(event)
-    current_seen = _as_utc(line.lastSeenAt)
     incoming_seen = _as_utc(seen_at)
-    if current_seen and incoming_seen and incoming_seen < current_seen:
+    updated = []
+    for line in lines:
+        current_seen = _as_utc(line.lastSeenAt)
+        if current_seen and incoming_seen and incoming_seen < current_seen:
+            continue
+        line.deviceOnline = status != DISCONNECTED
+        line.lastSeenAt = seen_at
+        line.updatedAt = utcnow_iso()
+        repo.upsert_line_status(line)
+        _push(repo, line, offline=not line.deviceOnline, sent_at=line.updatedAt)
+        updated.append(line.lineId)
+    if not updated:
         return {
             "status": "IGNORED_STALE",
             "sensorId": sensor_id,
-            "lineId": line.lineId,
-            "lastSeenAt": line.lastSeenAt,
+            "lineId": lines[0].lineId,
+            "lastSeenAt": lines[0].lastSeenAt,
         }
-
-    line.deviceOnline = status != DISCONNECTED
-    line.lastSeenAt = seen_at
-    line.updatedAt = utcnow_iso()
-    repo.upsert_line_status(line)
-    _push(repo, line, offline=not line.deviceOnline, sent_at=line.updatedAt)
     return {
         "status": "UPDATED",
         "sensorId": sensor_id,
-        "lineId": line.lineId,
-        "deviceOnline": line.deviceOnline,
-        "lastSeenAt": line.lastSeenAt,
+        "lineId": updated[0],
+        "lineIds": updated,
+        "deviceOnline": status != DISCONNECTED,
+        "lastSeenAt": seen_at,
     }
+
+
+def _lines_of_device(repo, device_id: str) -> list:
+    """DEVICE lines owned by one IoT Thing: the piezo line (sensorId == thing) and
+    load-cell channel lines (sensorId == "thing#n")."""
+    wanted = device_id.strip().lower()
+    out = []
+    for line in repo.list_lines():
+        sid = (line.sensorId or "").strip().lower()
+        if line.sensorMode == records.SENSOR_DEVICE and (sid == wanted or sid.startswith(wanted + records.TENSION_SENSOR_SEP)):
+            out.append(line)
+    return out
 
 
 def sweep_timeouts(repo, *, now: datetime | None = None) -> dict:
