@@ -483,6 +483,85 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
 
+  /v1/email-recipients:
+    get:
+      tags: [Email Recipients]
+      summary: 경보 이메일 수신자 목록(SNS 경보 토픽의 이메일 구독)
+      operationId: listEmailRecipients
+      responses:
+        "200":
+          description: 이메일 수신자 목록. status가 PENDING이면 수신자 확인 전이며 id가 null
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/EmailRecipient" }
+    post:
+      tags: [Email Recipients]
+      summary: 경보 이메일 수신자 추가(SNS가 확인 메일 발송)
+      operationId: addEmailRecipient
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+      responses:
+        "200":
+          description: 추가된 수신자(status PENDING)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EmailRecipient" }
+        "409": { description: 이미 등록된 이메일 }
+
+  /v1/email-recipients/{subscriptionId}:
+    delete:
+      tags: [Email Recipients]
+      summary: 경보 이메일 수신자 삭제(확인된 구독만 가능)
+      operationId: deleteEmailRecipient
+      parameters:
+        - { name: subscriptionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: 삭제됨 }
+        "404": { description: 이 토픽의 확인된 이메일 구독이 아님 }
+
+  /v1/settings/tension-binding:
+    get:
+      tags: [Tension Sensor]
+      summary: 장력센서 1, 2와 계류삭의 웹 연결 조회
+      operationId: getTensionBinding
+      responses:
+        "200":
+          description: 채널별 lineId. null이면 게이트웨이 실행 인자(--s1-line, --s2-line)를 사용
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TensionBinding" }
+    put:
+      tags: [Tension Sensor]
+      summary: 장력센서 채널을 계류삭에 연결 또는 해제
+      description: 한 계류삭에는 센서 하나만 연결됨. 다른 채널에 연결돼 있던 계류삭이면 그 채널은 해제되고, 연결이 풀린 계류삭의 장력 표시는 즉시 지워짐.
+      operationId: setTensionBinding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel]
+              properties:
+                channel: { type: integer, enum: [1, 2] }
+                lineId: { type: string, nullable: true, description: "null이면 해당 채널 연결 해제" }
+      responses:
+        "200":
+          description: 변경 후 연결 상태
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TensionBinding" }
+        "404": { description: lineId 없음 }
+
   /v1/sms-recipients:
     get:
       tags: [SMS Recipients]
@@ -921,6 +1000,24 @@ components:
         CAUTION: { type: number, minimum: 0, maximum: 1 }
         DANGER: { type: number, minimum: 0, maximum: 1 }
 
+    EmailRecipient:
+      type: object
+      required: [email, status]
+      properties:
+        id: { type: string, nullable: true, description: "SNS 구독 ID(확인 전 null)" }
+        email: { type: string }
+        status: { type: string, enum: [CONFIRMED, PENDING] }
+    TensionBinding:
+      type: object
+      properties:
+        channels:
+          type: array
+          items:
+            type: object
+            properties:
+              channel: { type: integer, enum: [1, 2] }
+              lineId: { type: string, nullable: true }
+        updatedAt: { type: string, format: date-time, nullable: true }
     LineStatus:
       type: object
       required: [lineId, siteId, berthId, riskLevel, riskScore, updatedAt, layout, deviceOnline, sensorMode]

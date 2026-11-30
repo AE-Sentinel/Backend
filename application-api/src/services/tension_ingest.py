@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from common.ids import new_trace_id, utcnow_iso
 from models import contracts
-from services import realtime
+from services import realtime, tension_binding
 from services.sensor_presence import _sensor_id
 
 SCHEMA_VERSION = "tension.frame.v1"
@@ -98,7 +98,7 @@ def ingest(repo, event: dict, *, now: datetime | None = None) -> dict:
     if link not in (LINK_OK, LINK_LOST):
         raise ValueError("link must be OK or LOST")
     observed, observed_at = _iso_ms(event.get("observedAt"))
-    channels = _channels(event, link)
+    channels = tension_binding.resolve(repo, _channels(event, link))
     device = _device(event) if link == LINK_OK else {}
 
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

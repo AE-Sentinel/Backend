@@ -205,6 +205,12 @@ class InMemoryAppRepository:
         self.upsert_line_status(line)
         return True
 
+    def clear_line_tension(self, line_id: str) -> None:
+        line = self.get_line(line_id)
+        if line is not None and line.tension is not None:
+            line.tension = None
+            line.updatedAt = utcnow_iso()
+
     def apply_line_tension(self, line_id: str, tension: dict) -> str:
         """Store a tension frame only if strictly newer (by gateway ``observedAt``).
 
@@ -583,6 +589,20 @@ class DynamoAppRepository(InMemoryAppRepository):
                 return False
             raise
         return True
+
+    def clear_line_tension(self, line_id: str) -> None:
+        from botocore.exceptions import ClientError
+
+        try:
+            self._lines_tbl.update_item(
+                Key={"lineId": line_id},
+                UpdateExpression="REMOVE tension SET updatedAt = :now",
+                ConditionExpression="attribute_exists(lineId)",
+                ExpressionAttributeValues={":now": utcnow_iso()},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
 
     def apply_line_tension(self, line_id: str, tension: dict) -> str:
         """Conditional write: concurrent Lambda invocations never roll a frame back."""

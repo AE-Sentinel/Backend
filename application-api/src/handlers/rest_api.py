@@ -18,6 +18,9 @@ A single router Lambda serving all ``/v1`` routes plus self-hosted API docs.
              GET/DELETE       /v1/alerts/{alertId}
              POST             /v1/alerts/test
     SMS      GET/POST          /v1/sms-recipients
+    Tension  GET/PUT           /v1/settings/tension-binding   (sensor 1/2 -> lineId)
+    Email    GET/POST          /v1/email-recipients   (SNS alert topic email subscriptions)
+             DELETE            /v1/email-recipients/{subscriptionId}
              GET/PUT/DELETE    /v1/sms-recipients/{recipientId}
     Settings GET/PUT           /v1/settings/piezo-bands
     Vessels  GET/POST         /v1/vessels
@@ -43,7 +46,7 @@ from common.errors import AppError, ROUTE_NOT_FOUND
 from common.ids import new_request_id
 from models import records
 from repositories.app_repository import get_repository
-from services import assistant_service, command_service, marine_service, port_call_service, port_log_service, query_service, tension_control
+from services import assistant_service, command_service, email_recipients, tension_binding, marine_service, port_call_service, port_log_service, query_service, tension_control
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +151,11 @@ def _route(event: dict, repo):
         if method == "GET":
             return tension_control.status(repo)
         return tension_control.request_change(repo, rest.parse_body(event))
+    if seg == ["settings", "tension-binding"]:
+        if method == "GET":
+            return tension_binding.get(repo)
+        if method == "PUT":
+            return tension_binding.bind(repo, rest.parse_body(event))
     if seg == ["settings", "piezo-bands"]:
         if method == "GET":
             return query_service.get_piezo_bands(repo)
@@ -168,6 +176,15 @@ def _route(event: dict, repo):
             return command_service.update_sms_recipient(repo, recipient_id, rest.parse_body(event))
         if method == "DELETE":
             return command_service.delete_sms_recipient(repo, recipient_id)
+
+    # --- alert email recipients (SNS topic email subscriptions) ---
+    if seg == ["email-recipients"]:
+        if method == "GET":
+            return email_recipients.list_recipients()
+        if method == "POST":
+            return email_recipients.add_recipient(rest.parse_body(event))
+    if len(seg) == 2 and seg[0] == "email-recipients" and method == "DELETE":
+        return email_recipients.remove_recipient(seg[1])
 
     # --- vessels ---
     if seg == ["vessels"]:

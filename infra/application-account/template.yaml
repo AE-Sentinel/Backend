@@ -410,6 +410,7 @@ Resources:
           TENSION_MAX_FUTURE_SKEW_SECONDS: "5"
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBReadPolicy: { TableName: !Ref SettingsTable }  # web sensor-line binding
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
         - Statement:
             - Sid: WebSocketPush
@@ -600,6 +601,11 @@ Resources:
           ASSISTANT_FUNCTION_NAME: !Ref AssistantFunction
           ASSISTANT_TABLE: !Ref AssistantTable
       Policies:
+        # Alert email recipients managed from the web (services/email_recipients.py).
+        - Statement:
+            - Effect: Allow
+              Action: [sns:ListSubscriptionsByTopic, sns:Subscribe, sns:Unsubscribe]
+              Resource: [!Ref AlertsTopic, !Sub "${AlertsTopic}:*"]
         # Live tension thresholds (services/tension_control.py): command topic only.
         - Statement:
             - Effect: Allow
