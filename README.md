@@ -41,6 +41,7 @@ IoT Rule ─▶ ingest(handler) ─▶ validate(ae-feature-event.v2)
 | `handlers.ingest.handler` | IoT Rule (동일 계정) | 이벤트 검증·중복 제거 → 윈도 추론 오케스트레이션 |
 | `handlers.rest_api.handler` | API Gateway (REST proxy) | 아래 `/v1` 라우트 전체 + 문서 |
 | `handlers.websocket.handler` | API Gateway WebSocket | `$connect`/`$disconnect` 연결 관리 |
+| `handlers.port_mooring_sync.handler` | EventBridge Schedule (10분) | Port-MIS 재항 화물선 자동 계류·출항 반영(`services/port_mooring_sync.py`) |
 
 ---
 
@@ -223,6 +224,11 @@ deviceOnline?, lastSeenAt?, snapbackZone?, alertMessage? }`. 피에조 추론 �
 실린다. 원시값은 `sensor.reading.received`로 SageMaker 추론 전에 즉시 전달되고,
 판정 위험도는 추론 완료 후 `risk.*`로 별도 전달된다.
 (스키마: [`ws-risk-message.v1.json`](https://github.com/AWS-PBL-6/docs/blob/main/packages/contracts/schemas/websocket/ws-risk-message.v1.json))
+
+장력센서 2채널 프레임은 별도 타입 `tension.reading.received`로 전달된다. `data`는 `{ lineId, tension }`이며
+`riskLevel`이 없다. AI 판정과 분리된 임계값 경고이고 단위는 ADC count다.
+(스키마: [`ws-tension-message.v1.json`](https://github.com/AWS-PBL-6/docs/blob/main/packages/contracts/schemas/websocket/ws-tension-message.v1.json),
+운영 절차: [장력센서 2채널 실시간 연동 가이드](https://github.com/AWS-PBL-6/docs/blob/main/docs/operations/tension-sensor-live-guide.md))
 
 ---
 

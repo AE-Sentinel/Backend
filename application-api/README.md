@@ -43,6 +43,7 @@ tests/
 | 핸들러 | 트리거 | 역할 |
 | --- | --- | --- |
 | `handlers.ingest.handler` | IoT Rule (동일 계정 invoke) | 이벤트 검증 · 중복 제거 후 오케스트레이션 실행 |
+| `handlers.tension.handler` | IoT Rule `aesentinel/+/tension` | 장력센서 2채널 프레임 검증, 조건부 저장, WebSocket 전송(추론, 알림 없음) |
 | `handlers.rest_api.handler` | API Gateway (REST proxy) | 아래 `/v1` 라우트 전체 |
 | `handlers.websocket.handler` | API Gateway WebSocket | `$connect` / `$disconnect` 연결 관리 |
 

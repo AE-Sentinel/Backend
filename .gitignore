@@ -1,1 +1,7 @@
 .DS_Store
+# Local secrets and build/test output: never commit
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.aws-sam/

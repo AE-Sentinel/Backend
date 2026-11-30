@@ -105,6 +105,15 @@ class PortMooringSyncTest(unittest.TestCase):
         done = cmd.depart_vessel(self.repo, mine["vesselId"])["vessel"]
         self.assertNotIn("portMisDepartedAt", done)  # operator departure clears the notice
 
+    def test_tension_mapped_line_blocks_auto_departure(self) -> None:
+        sync.sync(self.repo, {"inPort": [_port("3FAB1")], "events": []})
+        line = _mine(self.repo, "3FAB1")[0][0]
+        line.tension = {"channel": 1, "link": "OK", "observedAt": "2026-11-30T01:00:00.000Z"}
+        self.repo.upsert_line_status(line)
+        out = sync.sync(self.repo, {"inPort": [], "events": [_dep("3FAB1")]})
+        self.assertEqual((out["departed"], out["notified"]), ([], ["pm-3FAB1"]))
+        self.assertEqual(len(_mine(self.repo, "3FAB1")[0]), 8)  # nothing removed
+
     def test_operator_departure_leftovers_are_swept(self) -> None:
         sync.sync(self.repo, {"inPort": [_port("3FAB1")], "events": []})
         cmd.depart_vessel(self.repo, "pm-3FAB1")  # releases lines, keeps them

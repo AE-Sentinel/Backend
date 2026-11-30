@@ -1,0 +1,4 @@
+# Anthropic Python SDK for the assistant Lambda only (layer AnthropicSdkLayer).
+# boto3/botocore come from the Lambda runtime.
+# 1.x on purpose: 2.x sends API version 2026-10-21, which Bedrock accepts only for Claude 4.7+.
+anthropic==1.17.0

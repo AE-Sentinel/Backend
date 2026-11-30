@@ -50,6 +50,12 @@ Parameters:
     Type: String
     Default: "aesentinel/+/heartbeat"
     Description: MQTT heartbeat topic. Devices publish at least every 30 seconds.
+  TensionTopicFilter:
+    Type: String
+    Default: "aesentinel/+/tension"
+    Description: >
+      MQTT topic for load-cell threshold frames (tension.frame.v1) relayed by
+      the laptop gateway. Screen-only: no inference, events, email or SMS.
   SensorHeartbeatTimeoutSeconds:
     Type: Number
     Default: 120
@@ -385,6 +391,40 @@ Resources:
             Sql: !Sub "SELECT *, topic(2) AS topicSensorId FROM '${PiezoTopicFilter}'"
 
   # -------------------------------------------------------------------------
+  # Lambda: load-cell tension threshold frames (2-channel Arduino via gateway)
+  # Stores the latest frame per mapped line and pushes it over WebSocket.
+  # Kept apart from AI riskLevel/events/alerts by design.
+  # -------------------------------------------------------------------------
+  TensionIngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingest-tension"
+      CodeUri: ../../application-api/src
+      Handler: handlers.tension.handler
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+          TENSION_MAX_FRAME_AGE_SECONDS: "10"
+          TENSION_MAX_FUTURE_SKEW_SECONDS: "5"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - Statement:
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+      Events:
+        IotTension:
+          Type: IoTRule
+          Properties:
+            AwsIotSqlVersion: "2016-03-23"
+            # aesentinel/{thingName}/tension; topic id must equal source.deviceId.
+            Sql: !Sub "SELECT *, topic(2) AS topicSensorId FROM '${TensionTopicFilter}'"
+
+  # -------------------------------------------------------------------------
   # Lambda: sensor connection state
   # - AWS IoT lifecycle events update online/offline immediately.
   # - Device heartbeat and accepted measurements refresh lastSeenAt.
@@ -436,6 +476,110 @@ Resources:
             Input: '{"sensorStatus":"TIMEOUT_SWEEP"}'
 
   # -------------------------------------------------------------------------
+  # Port-MIS mooring sync: every in-port North Port cargo ship becomes a vessel
+  # with a sensorless mooring set; Port-MIS departures release it (10 min).
+  # -------------------------------------------------------------------------
+  PortMooringSyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-port-mooring-sync"
+      CodeUri: ../../application-api/src
+      Handler: handlers.port_mooring_sync.handler
+      Timeout: 120  # Port-MIS paging (~40 s worst case) plus the first run's ~300 item writes
+      MemorySize: 256
+      Environment:
+        Variables:
+          DATA_GO_KR_KEY_PARAM: /ae-sentinel/data-go-kr-service-key
+      Policies:
+        - SSMParameterReadPolicy:
+            ParameterName: ae-sentinel/data-go-kr-service-key
+        - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref VesselsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref BollardsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SettingsTable }  # Port-MIS snapshot read by REST
+      Events:
+        Every10Minutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(10 minutes)
+            Description: Moor in-port Port-MIS cargo ships in the twin and release departed ones.
+            Enabled: true
+
+  # -------------------------------------------------------------------------
+  # Conversational AI guidance (POST /v1/assistant/messages -> async invoke)
+  # Claude Opus 5.5 on Bedrock; answers stream over the WebSocket API.
+  # -------------------------------------------------------------------------
+  AnthropicSdkLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-anthropic-sdk"
+      ContentUri: ../../application-api/layers/anthropic
+      CompatibleRuntimes: [python3.13]
+      CompatibleArchitectures: [arm64]
+    Metadata:
+      BuildMethod: python3.13
+      BuildArchitecture: arm64
+
+  # Audit log + conversation history (pk=conv#<id>, sk=<time>#<requestId>) and
+  # per-user in-flight lock (pk=lock#<sub>). Items expire via TTL (90 days).
+  AssistantTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-assistant"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+  AssistantFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-assistant"
+      CodeUri: ../../application-api/src
+      Handler: handlers.assistant.handler
+      Timeout: 150  # shorter than the 180 s lock, so a crashed run's lock self-expires
+      MemorySize: 1769  # 1 vCPU: the lazy anthropic import dominated cold starts at 512 MB (2026-11-30)
+      Layers: [!Ref AnthropicSdkLayer]
+      Environment:
+        Variables:
+          ASSISTANT_TABLE: !Ref AssistantTable
+          ASSISTANT_MODEL_ID: global.anthropic.claude-opus-4-6-v1
+          KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
+          DATA_GO_KR_KEY_PARAM: /ae-sentinel/data-go-kr-service-key
+          KHOA_STATION: DT_0005
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref LinesTable }
+        - DynamoDBReadPolicy: { TableName: !Ref EventsTable }
+        - DynamoDBReadPolicy: { TableName: !Ref VesselsTable }
+        - DynamoDBReadPolicy: { TableName: !Ref BollardsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AssistantTable }
+        - SSMParameterReadPolicy:
+            ParameterName: ae-sentinel/data-go-kr-service-key
+        - Statement:
+            - Sid: ClaudeInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                # global profile: the profile ARN plus the model in every region (region wildcard also matches empty)
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-opus-4-6-v1"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-opus-4-6-v1"
+            - Sid: ManualSearch
+              Effect: Allow
+              Action: bedrock:Retrieve
+              Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*"
+            - Sid: WebSocketPush
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+
+  # -------------------------------------------------------------------------
   # Lambda: REST API router (all /v1 routes)
   # -------------------------------------------------------------------------
   RestFunction:
@@ -450,11 +594,21 @@ Resources:
           WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
           IOT_SENSOR_DISCOVERY_ENABLED: "true"
           RESPONSE_GUIDANCE_FUNCTION_NAME: !Ref ResponseGuidanceFunction
+          # GET /v1/port/marine: KHOA open data (data.go.kr Decoding key as SecureString)
+          DATA_GO_KR_KEY_PARAM: /ae-sentinel/data-go-kr-service-key
+          KHOA_STATION: DT_0005
+          ASSISTANT_FUNCTION_NAME: !Ref AssistantFunction
+          ASSISTANT_TABLE: !Ref AssistantTable
       Policies:
+        # Live tension thresholds (services/tension_control.py): command topic only.
         - Statement:
             - Effect: Allow
               Action: iot:Publish
               Resource: !Sub "arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/aesentinel/factorypulse_gateway_01/tension/config/set"
+        - SSMParameterReadPolicy:
+            ParameterName: ae-sentinel/data-go-kr-service-key
+        - DynamoDBCrudPolicy: { TableName: !Ref AssistantTable }
+        - LambdaInvokePolicy: { FunctionName: !Ref AssistantFunction }
         - DynamoDBCrudPolicy: { TableName: !Ref LinesTable }
         - DynamoDBCrudPolicy: { TableName: !Ref EventsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref AlertsTable }
@@ -525,8 +679,16 @@ Resources:
       Handler: handlers.websocket.handler
       Timeout: 10
       MemorySize: 128
+      Environment:
+        Variables:
+          WEBSOCKET_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStageName}"
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref ConnectionsTable }
+        - Statement:
+            - Sid: WhoamiReply
+              Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
 
   # -------------------------------------------------------------------------
   # HTTP API (REST /v1)  -- WARNING: no authorizer yet (see README/notes)
@@ -582,9 +744,17 @@ Resources:
       RouteKey: "$disconnect"
       Target: !Sub "integrations/${WsIntegration}"
 
+  # Client sends {"action":"whoami"}; WebSocketFunction replies {"type":"ws.hello","connectionId":...}
+  WsWhoamiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "whoami"
+      Target: !Sub "integrations/${WsIntegration}"
+
   WsStage:
     Type: AWS::ApiGatewayV2::Stage
-    DependsOn: [WsConnectRoute, WsDisconnectRoute]
+    DependsOn: [WsConnectRoute, WsDisconnectRoute, WsWhoamiRoute]
     Properties:
       ApiId: !Ref WebSocketApi
       StageName: !Ref WebSocketStageName
@@ -738,6 +908,8 @@ Outputs:
     Value: !Ref ResponseGuidanceFunction
   SensorPresenceFunctionName:
     Value: !Ref SensorPresenceFunction
+  PortMooringSyncFunctionName:
+    Value: !Ref PortMooringSyncFunction
   RestFunctionName:
     Value: !Ref RestFunction
   WebSocketFunctionName:
